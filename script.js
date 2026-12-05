@@ -72,6 +72,7 @@ const state = {
 	openChainId: null,
 	chainTab: {},      // id ветки -> ключ группы
 	chainQuest: {},    // id ветки -> id открытого задания
+	locPick: {},       // ключ группы/задания -> id выбранного варианта локации
 	openFactionId: null,
 	openProvinces: new Set(),
 	measuring: false,
@@ -80,9 +81,12 @@ const state = {
 let edit = null;
 
 // ─── Данные ───────────────────────────────────────────────────────────────
-let markers = [], quests = [], branches = [], factions = [];
+let markers = [], quests = [], branches = [], groups = [], factions = [];
 const markerById = new Map();
 const branchById = new Map();
+const groupById = new Map();
+const questById = new Map();
+const groupsByBranch = new Map(); // ветка -> группы (по порядку sort)
 const questsByBranch = new Map();
 const questsByLocation = new Map();
 const questsByProvince = new Map();
@@ -166,6 +170,20 @@ function renderDescription(text) {
 		.replace(DESC_LINK_RE, (m, label, type, id) =>
 			`<span class="desc-link" data-action="ref" data-ref-type="${type}" data-ref-id="${esc(id)}"><img src="${descLinkIcon(type, id)}" alt="">${label}</span>`);
 }
+function renderInline(text) {
+	if (!text) return '';
+	return esc(text)
+		.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+		.replace(/_([^_]+)_/g, '<i>$1</i>')
+		.replace(/\n/g, '<br>')
+		.replace(DESC_LINK_RE, (m, label, type, id) =>
+			`<span class="desc-link" data-action="ref" data-ref-type="${type}" data-ref-id="${esc(id)}"><img src="${descLinkIcon(type, id)}" alt="">${label}</span>`);
+}
+function firstParagraphHTML(md) {
+	if (!md) return '';
+	const first = md.trim().split(/\n\s*\n/)[0] || '';
+	return renderInline(first.replace(/^\s*>\s?/gm, ''));
+}
 // Первый абзац описания простым текстом — для карточек (ветка, задание).
 function firstParagraph(md) {
 	if (!md) return '';
@@ -192,20 +210,24 @@ function questLatLng(q) {
 	return null;
 }
 
-const branchGroupKey = q => q.branch_or_group || `__solo_${q.id}`;
-// «Выполнено/всего» — по шагам, как branchProgress в script.js
-function branchProgress(members) {
-	const steps = new Map();
-	for (const q of members) {
-		const stepKey = q.branch_step ?? `__nostep_${q.id}`;
-		if (!steps.has(stepKey)) steps.set(stepKey, new Map());
-		pushTo(steps.get(stepKey), branchGroupKey(q), q);
+// Ключ вкладки для задания: его группа или «Без группы».
+const branchTabKey = q => q.group_id ? `g:${q.group_id}` : 'direct';
+// «Выполнено/всего»: группа — по тумблеру «нужны все / хватит одного»,
+// прямое задание — по себе.
+function branchProgress(branch, members) {
+	const direct = members.filter(q => !q.group_id);
+	let done = direct.filter(q => statusGroup(q.status) === 'done').length;
+	let total = direct.length;
+	for (const g of groupsByBranch.get(branch.id) || []) {
+		const qs = members.filter(q => q.group_id === g.id);
+		if (!qs.length) continue;
+		total++;
+		const ok = g.require_all
+			? qs.every(q => statusGroup(q.status) === 'done')
+			: qs.some(q => statusGroup(q.status) === 'done');
+		if (ok) done++;
 	}
-	let done = 0;
-	for (const groups of steps.values()) {
-		if ([...groups.values()].some(g => g.every(q => statusGroup(q.status) === 'done'))) done++;
-	}
-	return { done, total: steps.size };
+	return { done, total };
 }
 
 // ─── Поиск и его фильтры — «всё сразу»: провинции, журнал, слава, метки ──
@@ -264,7 +286,7 @@ function questPasses(q) {
 	if (!matchesSet(row?.traits || [], s.traits, s.modes.traits)) return false;
 	return textMatches([q.runame, questPlace(q), branchById.get(q.branch_id)?.runame]);
 }
-const questInJournal = q => questPasses(q) && state.status[statusGroup(q.status)];
+const questInJournal = q => questPasses(q);
 const factionPasses = f => textMatches([f.runame, f.title]);
 
 // ─── Карта ────────────────────────────────────────────────────────────────
@@ -367,6 +389,8 @@ function buildMarkers() {
 		if (row.lat == null || row.lng == null) continue;
 		const m = L.marker([row.lat, row.lng], { icon: makeIcon(row.location_type) });
 		m.bindTooltip(row.runame ?? '', { permanent: true, direction: 'bottom', offset: [0, (MARKER_SIZE[row.location_type] ?? 24) / 2], className: 'location-name-label', interactive: false });
+		m.on('mouseover', () => scheduleLocationHover(row));
+		m.on('mouseout', () => cancelLocationHover(row));
 		m.on('click', () => edit ? editMarkerClicked(row) : openLocationPopup(row, { fly: false }));
 		markerLayerById.set(row.id, m);
 	}
@@ -413,10 +437,9 @@ function refreshAll() {
 function updateMarkers() {
 	const questsOn = state.typesOn.has('quest');
 	const editing = kind => edit?.kind === kind ? edit.id : null;
-	// Задание видно на карте, если тип «Задания» включён, оно проходит поиск/фильтры
-	// и его статус выбран в журнале (state.status). Выполненные/проваленные
-	// (statusGroup = 'done') показываются только при включённом «Завершено».
-	const questOnMap = q => questsOn && questPasses(q) && state.status[statusGroup(q.status)];
+	// Задание видно на карте, если тип «Задания» включён и оно проходит поиск/фильтры
+	// (выполненные/проваленные на карту иконкой задания не выводим).
+	const questOnMap = q => questsOn && questPasses(q) && !isClosedStatus(q.status);
 	const allDone = qs => qs.every(q => isClosedStatus(q.status));
 	// Отметка: 0 — нет, 1 — посещено, 2 — зачищено. Ставится на сам div
 	// маркера (data-visit); у зачищенной ещё гаснет подпись.
@@ -468,20 +491,35 @@ const sidebarEl = document.getElementById('sidebar');
 const sidebarWidth = () => sidebarEl.classList.contains('is-collapsed') ? 0 : sidebarEl.offsetWidth;
 
 // Без точки привязки (задание без места) — попап внизу по центру карты.
-function openPopup(latlng, html, { offsetY = 0 } = {}) {
+let fullPopup = null;
+function closeFullPopup() {
+	if (fullPopup) {
+		const p = fullPopup;
+		fullPopup = null;
+		if (map.hasLayer(p)) map.removeLayer(p);
+	}
+	if (map._popup && map._popup !== hoverPopup?.popup) {
+		map.closePopup();
+	}
+}
+function openPopup(latlng, html, { offsetY = 0, autoPan = true, className = 'popup' } = {}) {
+	closeFullPopup();
 	const popup = L.popup({
-		className: 'popup',
+		className,
 		closeButton: false,
+		closeOnClick: false,
 		minWidth: 340,
 		maxWidth: 340,
 		maxHeight: Math.max(240, map.getSize().y - 120),
 		offset: [0, offsetY],
+		autoPan,
 		autoPanPaddingTopLeft: [sidebarWidth() + 24, 24],
 		autoPanPaddingBottomRight: [80, 24],
 	});
 	popup.setLatLng(latlng ?? map.containerPointToLatLng([(sidebarWidth() + map.getSize().x) / 2, map.getSize().y - 60]))
 		.setContent(html)
 		.openOn(map);
+	fullPopup = popup;
 	return popup;
 }
 // Перелёт к точке: она встаёт в середину видимой части карты (справа от
@@ -517,17 +555,25 @@ function questStatusHTML(q) {
 // в макете): блок цитаты прямым шрифтом, полоса — цвет статуса.
 const outcomeHTML = q => q.outcome
 	? `<p class="outcome outcome--${STATUS_LABEL[q.status] ? q.status : 'known'}">${esc(q.outcome).replace(/\n/g, '<br>')}</p>` : '';
-// У админа правые 40px карточки — зона, за которую задание тащат на карту
-// (см. «Перетаскивание задания»).
-function questCardHTML(q) {
-	const desc = q.short_description || firstParagraph(q.description);
-	return `<div class="quest-card${isClosedStatus(q.status) ? ' is-closed' : ''}"${state.isAdmin ? ` data-drag-quest="${q.id}"` : ''}>`
-		+ `<p class="quest-card__title">${esc(q.runame)}</p>`
-		+ questStatusHTML(q)
-		+ (desc ? `<p class="quest-card__desc">${esc(desc)}</p>` : '')
-		+ outcomeHTML(q)
-		+ questLinkHTML(q)
-		+ `</div>`;
+// Карточка задания внутри попапа локации/региона — компактная кликабельная строка в стиле нового дизайна.
+function popQuestHTML(q) {
+	const isDone = q.status === 'done';
+	const isFailed = q.status === 'failed';
+	const st = isDone ? 'done' : isFailed ? 'failed' : q.status === 'rumor' ? 'rumor' : 'known';
+	const iconSrc = st === 'done' ? 'images/ui/status/done.svg' : st === 'rumor' ? 'images/ui/status/rumor.svg' : 'images/ui/status/known.svg';
+	const branch = branchById.get(q.branch_id);
+	const sub = (isDone || isFailed)
+		? (firstParagraph(q.outcome) || branch?.runame || '')
+		: (branch?.runame || '');
+	const cls = 'pop-quest' + (isDone ? ' is-done' : isFailed ? ' is-failed' : '');
+	return `<button type="button" class="${cls}" data-action="open-quest" data-id="${q.id}"${state.isAdmin ? ` data-drag-quest="${q.id}"` : ''}>`
+		+ `<img class="pop-quest__ico" src="${iconSrc}" alt="" aria-hidden="true">`
+		+ `<span class="pop-quest__body">`
+		+ `<span class="pop-quest__title">${esc(q.runame)}</span>`
+		+ (sub ? `<span class="pop-quest__sub">${esc(sub)}</span>` : '')
+		+ `</span>`
+		+ `<svg class="pop-quest__arr" aria-hidden="true"><use href="#ico-arr"/></svg>`
+		+ `</button>`;
 }
 
 // Картинка-фон попапа локации. Видимая область — row.image_view
@@ -537,10 +583,13 @@ const DEFAULT_IMAGE_VIEW = { x: .5, y: 1, zoom: 1 };
 const imageViewStyle = v => `--x: ${(v.x * 100).toFixed(2)}%; --y: ${(v.y * 100).toFixed(2)}%; --zoom: ${(+v.zoom).toFixed(3)}`;
 const popBgHTML = row => row.image
 	? `<div class="pop__bg" style="${imageViewStyle(row.image_view ?? DEFAULT_IMAGE_VIEW)}"><img src="${esc(row.image)}" alt=""></div>` : '';
+const popDividerHTML = () => `<div class="pop__divider" aria-hidden="true"></div>`;
 
-// Карандаш у заголовка попапа (только админ) — открывает форму правки.
-const popEditHTML = (action, id, title) => state.isAdmin
-	? `<img class="pop__edit" src="images/ui/edit.svg" alt="" title="${title}" data-action="${action}" data-id="${id}">` : '';
+// Кнопка «Редактировать» в шапке попапа (только админ).
+const popEditBtnHTML = (action, id, title) => state.isAdmin
+	? `<button type="button" class="pop-btn pop-btn--edit" data-action="${action}" data-id="${id}" title="${title}"><img src="images/ui/edit.png" alt=""><span>Редактировать</span></button>` : '';
+const popAdminBarHTML = (left, right = '') => (left || right)
+	? `<div class="pop__admin-bar">${left}${right}</div>` : '';
 
 // Отметка посещения в попапе: клик листает 0 → посещено → зачищено → 0.
 const VISIT_TIP = ['Отметить посещённым', 'Посещено — отметить зачищенным', 'Зачищено — снять отметку'];
@@ -548,7 +597,7 @@ const VISIT_LABEL = ['Отметить', 'Посещено', 'Зачищено']
 const visitBadgeSrc = () => 'images/ui/visited/check-visited.png';
 function visitToggleHTML(row) {
 	const level = Number(row.visit_state) || 0;
-	return `<button type="button" class="visit-toggle visit-toggle--${level}" data-action="cycle-visit" data-id="${row.id}" title="${VISIT_TIP[level]}" aria-label="${VISIT_TIP[level]}">`
+	return `<button type="button" class="pop-btn visit-toggle visit-toggle--${level}" data-action="cycle-visit" data-id="${row.id}" title="${VISIT_TIP[level]}" aria-label="${VISIT_TIP[level]}">`
 		+ `<img src="${visitBadgeSrc()}" alt=""><span class="visit-toggle__label">${VISIT_LABEL[level]}</span></button>`;
 }
 
@@ -558,40 +607,90 @@ function locationPopupHTML(row, { preview = false } = {}) {
 		.map(t => `<img src="images/icons/${t}.png" alt="" title="${esc(TRAITS.find(x => x.key === t).label)}">`).join('');
 	const qs = preview ? [] : (questsByLocation.get(row.id) || []).filter(questVisibleBase).sort(byName);
 	const addQuest = state.isAdmin && !preview ? addButtonHTML('Новое задание', 'new-quest', `location:${row.id}`) : '';
+	const editBtn = !preview ? popEditBtnHTML('edit-marker', row.id, 'Редактировать локацию') : '';
 	const visitBtn = state.isAdmin && !preview ? visitToggleHTML(row) : '';
-	return `<div class="pop">`
-		+ popBgHTML(row)
-		+ `<div class="pop__head"><div class="pop__title-row"><h2 class="pop__title">${esc(row.runame)}</h2>${preview ? '' : popEditHTML('edit-marker', row.id, 'Редактировать локацию')}${traits}${visitBtn}</div>`
-		+ (row.engname ? `<p class="pop__eng">${esc(row.engname)}</p>` : '')
-		+ `</div>`
-		+ infoGridHTML([
+	const sections = [
+		infoGridHTML([
 			row.faction && { label: 'Фракция', value: row.faction, ...regionAction(factionRegionId(row.faction)) },
 			row.province && { label: 'Провинция', value: row.province, action: 'open-province', id: row.province },
-		])
-		+ (row.description ? `<div class="pop__desc">${renderDescription(row.description)}</div>` : '')
-		+ questsBlockHTML(qs, addQuest)
+		]),
+		row.description ? `<div class="pop__desc">${renderDescription(row.description)}</div>` : '',
+		questsBlockHTML(qs, addQuest),
+	].filter(Boolean);
+	const imgExpandBtn = row.image && !preview
+		? `<button type="button" class="pop__img-expand" data-action="open-image" data-src="${esc(row.image)}" data-title="${esc(row.runame)}" data-credit="${esc(row.image_credit || '')}" title="Открыть изображение" aria-label="Открыть изображение"></button>`
+		: '';
+	return `<div class="pop">`
+		+ popBgHTML(row)
+		+ imgExpandBtn
+		+ `<div class="pop__head">`
+		+ `<div class="pop__title-row"><h2 class="pop__title">${esc(row.runame)}</h2>${traits}</div>`
+		+ (row.engname ? `<p class="pop__eng">${esc(row.engname)}</p>` : '')
+		+ popAdminBarHTML(editBtn, visitBtn)
+		+ `</div>`
+		+ `<div class="pop__body"><div class="pop__body-in">`
+		+ (sections.length ? popDividerHTML() + sections.join(popDividerHTML()) : '')
+		+ `</div></div>`
 		+ `</div>`;
 }
 // Блок «Задания» в попапе локации / провинции.
 const questsBlockHTML = (qs, addQuest) => qs.length || addQuest
-	? `<div class="pop__quests"><div class="pop__quests-head"><p class="pop__section-label">Задания</p>${addQuest}</div>${qs.map(questCardHTML).join('')}</div>` : '';
+	? `<div class="pop__quests"><div class="pop__quests-head"><p class="pop__section-label">Задания</p>${addQuest}</div>`
+		+ (qs.length ? `<div class="pop__quests-list">${qs.map(popQuestHTML).join('<div class="pop__divider pop__divider--flush" aria-hidden="true"></div>')}</div>` : '')
+		+ `</div>`
+	: '';
 // Значение в инфо-сетке, ведущее к региону на карте (если он есть).
 const regionAction = id => id ? { action: 'focus-region', id } : {};
 const factionRegionId = name => name ? regionsFactions.features.find(f => f.properties.name === name)?.properties.id : null;
+const rumorRowHTML = (val = '') => `<div class="rumor-item">`
+	+ `<textarea class="textarea rumor-item__input" name="rumor_item" rows="2" placeholder="Текст слуха...">${esc(val)}</textarea>`
+	+ `<button type="button" class="input-btn rumor-item__del" data-action="remove-rumor" title="Удалить слух" aria-label="Удалить слух">${forms.icon('trash')}</button>`
+	+ `</div>`;
+function questRumorsHTML(q) {
+	const list = (Array.isArray(q.rumors) ? q.rumors : []).map(r => String(r || '').trim()).filter(Boolean);
+	if (!list.length) return '';
+	return `<div class="pop__rumors">`
+		+ `<p class="pop__section-label">Слухи</p>`
+		+ `<div class="pop__rumors-list">${list.map(r =>
+			`<div class="pop__rumor-row">`
+			+ `<img class="pop__rumor-ico" src="images/ui/status/rumor.svg" alt="" aria-hidden="true">`
+			+ `<div class="pop__rumor-txt">${renderDescription(r)}</div>`
+			+ `</div>`
+		).join('')}</div></div>`;
+}
+function questAftermathHTML(q) {
+	if (!q.outcome) return '';
+	const st = q.status === 'done' ? 'done' : q.status === 'failed' ? 'failed' : q.status === 'rumor' ? 'rumor' : 'known';
+	const iconSrc = st === 'done' ? 'images/ui/status/done.svg' : st === 'rumor' ? 'images/ui/status/rumor.svg' : 'images/ui/status/known.svg';
+	return `<div class="pop__aftermath">`
+		+ `<p class="pop__section-label">Последствия</p>`
+		+ `<div class="pop__aftermath-row pop__aftermath-row--${st}">`
+		+ `<img class="pop__aftermath-ico" src="${iconSrc}" alt="" aria-hidden="true">`
+		+ `<p class="pop__aftermath-txt">${renderInline(q.outcome)}</p>`
+		+ `</div></div>`;
+}
 function questPopupHTML(q) {
 	const chars = (q.characters || []).map(c => `<img src="images/icons/${c}.png" alt="" title="${esc(CHARACTERS.find(x => x.key === c)?.label ?? c)}">`).join('');
 	const branch = branchById.get(q.branch_id);
-	return `<div class="pop pop--quest">`
-		+ `<div class="pop__head"><div class="pop__title-row"><h2 class="pop__title">${esc(q.runame)}</h2>${popEditHTML('edit-quest', q.id, 'Редактировать задание')}${chars}</div></div>`
-		+ infoGridHTML([
+	const editBtn = popEditBtnHTML('edit-quest', q.id, 'Редактировать задание');
+	const sections = [
+		infoGridHTML([
 			{ label: 'Место', value: questPlace(q), ...(q.anchor_kind === 'location' ? { action: 'open-location', id: q.anchor_location_id }
 				: q.anchor_kind === 'province' ? regionAction(q.anchor_province_id)
 				: q.anchor_kind === 'faction' ? regionAction(q.anchor_faction_id) : {}) },
 			branch && { label: 'Ветка заданий', value: branch.runame, action: 'open-chain', id: q.id },
-		])
-		+ (q.description ? `<div class="pop__desc">${renderDescription(q.description)}</div>`
-			: q.short_description ? `<div class="pop__desc"><p>${esc(q.short_description)}</p></div>` : '')
-		+ (q.outcome ? `<div class="pop__outcome">${outcomeHTML(q)}</div>` : '')
+		]),
+		q.description ? `<div class="pop__desc">${renderDescription(q.description)}</div>`
+			: q.short_description ? `<div class="pop__desc"><p>${esc(q.short_description)}</p></div>` : '',
+		questRumorsHTML(q),
+		questAftermathHTML(q),
+	].filter(Boolean);
+	return `<div class="pop pop--quest">`
+		+ `<div class="pop__head">`
+		+ `<div class="pop__title-row"><h2 class="pop__title">${esc(q.runame)}</h2>${chars}</div>`
+		+ popAdminBarHTML(editBtn)
+		+ `</div>`
+		+ (sections.length ? popDividerHTML() + sections.join(popDividerHTML()) : '')
 		+ `</div>`;
 }
 // Попап региона — провинции или территории фракции: его задания и, для
@@ -601,19 +700,24 @@ function regionPopupHTML(p) {
 	const idKey = `anchor_${kind}_id`;
 	const qs = p.id ? quests.filter(q => q.anchor_kind === kind && q[idKey] === p.id && questVisibleBase(q)).sort(byName) : [];
 	const addQuest = p.id && state.isAdmin ? addButtonHTML('Новое задание', 'new-quest', `${kind}:${p.id}`) : '';
+	const sections = [
+		infoGridHTML([p.owner && p.owner !== p.name && { label: 'Фракция', value: p.owner, ...regionAction(factionRegionId(p.owner)) }]),
+		p.description ? `<div class="pop__desc">${renderDescription(p.description)}</div>` : '',
+		questsBlockHTML(qs, addQuest),
+	].filter(Boolean);
 	return `<div class="pop">`
 		+ `<div class="pop__head"><div class="pop__title-row"><h2 class="pop__title">${esc(p.name)}</h2></div>`
 		+ (p.engname ? `<p class="pop__eng">${esc(p.engname)}</p>` : '')
 		+ `</div>`
-		+ infoGridHTML([p.owner && p.owner !== p.name && { label: 'Фракция', value: p.owner, ...regionAction(factionRegionId(p.owner)) }])
-		+ (p.description ? `<div class="pop__desc">${renderDescription(p.description)}</div>` : '')
-		+ questsBlockHTML(qs, addQuest)
+		+ (sections.length ? popDividerHTML() + sections.join(popDividerHTML()) : '')
 		+ `</div>`;
 }
 // Открытый попап держит подсветку своего региона.
 function openRegionPopup(layer, latlng) {
 	const p = layer._region.props;
-	openPopup(latlng, regionPopupHTML(p));
+	const popup = openPopup(latlng, regionPopupHTML(p), { className: 'popup is-entering is-opening' });
+	const el = popup.getElement();
+	setTimeout(() => el?.classList.remove('is-entering', 'is-opening'), 480);
 	popupPlace = { kind: p.tier === 'province' ? 'province' : 'faction', id: p.id, name: p.name };
 	const prev = selectedRegion;
 	selectedRegion = layer;
@@ -623,12 +727,104 @@ function openRegionPopup(layer, latlng) {
 // Место, чей попап открыт (локация / провинция / территория фракции), — на
 // него можно бросить задание, перетаскивая (см. «Перетаскивание задания»).
 let popupPlace = null;
-map.on('popupclose', () => {
+let hoverPopup = null; // { popup, rowId, leaveTimer }
+let hoverTimer = null;
+
+map.on('popupclose', e => {
+	if (hoverPopup && e.popup === hoverPopup.popup) {
+		clearTimeout(hoverPopup.leaveTimer);
+		hoverPopup = null;
+		return;
+	}
+	if (e.popup === fullPopup) fullPopup = null;
 	popupPlace = null;
 	const prev = selectedRegion;
 	selectedRegion = null;
 	if (prev) regionStyle(prev);
 });
+map.on('movestart zoomstart', () => {
+	clearTimeout(hoverTimer);
+	hoverTimer = null;
+	closeHoverPopup({ immediate: true });
+});
+// Сворачиваем попап по клику на пустую область карты (вместо штатного preclick Leaflet,
+// который закрывал попап раньше обработчика клика по маркеру и ломал toggle/плавное раскрытие).
+map.on('click', e => {
+	if (e.originalEvent?.target?.closest('.haven-marker, .leaflet-interactive, .leaflet-popup')) return;
+	closeFullPopup();
+});
+
+function locationOffsetY(row) {
+	const shownAsQuest = markerLayerById.get(row.id)?._asQuest;
+	return -(shownAsQuest ? MARKER_SIZE.quest : MARKER_SIZE[row.location_type] ?? 24) / 2;
+}
+function closeHoverPopup({ immediate = false } = {}) {
+	if (!hoverPopup) return;
+	const cur = hoverPopup;
+	clearTimeout(cur.leaveTimer);
+	if (immediate) {
+		hoverPopup = null;
+		if (map.hasLayer(cur.popup)) map.removeLayer(cur.popup);
+		return;
+	}
+	cur.popup.getElement()?.classList.add('is-leaving');
+	cur.leaveTimer = setTimeout(() => {
+		if (hoverPopup !== cur) return;
+		hoverPopup = null;
+		if (map.hasLayer(cur.popup)) map.removeLayer(cur.popup);
+	}, 120);
+}
+const isSameLocationFullOpen = row => Boolean(
+	popupPlace?.kind === 'location' && popupPlace.id === row.id && fullPopup && map.hasLayer(fullPopup)
+);
+
+function scheduleLocationHover(row) {
+	if (edit || state.measuring || isSameLocationFullOpen(row)) return;
+	if (hoverPopup && hoverPopup.rowId === row.id) {
+		clearTimeout(hoverPopup.leaveTimer);
+		hoverPopup.leaveTimer = null;
+		hoverPopup.popup.getElement()?.classList.remove('is-leaving');
+		return;
+	}
+	clearTimeout(hoverTimer);
+	hoverTimer = setTimeout(() => {
+		hoverTimer = null;
+		if (edit || state.measuring || isSameLocationFullOpen(row)) return;
+		if (hoverPopup) closeHoverPopup({ immediate: true });
+		// Добавляем превью отдельным слоем (addTo вместо openOn), чтобы оно всплывало
+		// даже когда на карте уже открыт другой полный попап, не закрывая его.
+		const popup = L.popup({
+			className: 'popup is-hover',
+			closeButton: false,
+			closeOnClick: false,
+			autoClose: false,
+			autoPan: false,
+			minWidth: 340,
+			maxWidth: 340,
+			maxHeight: Math.max(240, map.getSize().y - 120),
+			offset: [0, locationOffsetY(row)],
+		}).setLatLng([row.lat, row.lng]).setContent(locationPopupHTML(row)).addTo(map);
+		hoverPopup = { popup, rowId: row.id, leaveTimer: null };
+	}, 220);
+}
+function cancelLocationHover(row) {
+	clearTimeout(hoverTimer);
+	hoverTimer = null;
+	if (hoverPopup && (!row || hoverPopup.rowId === row.id)) closeHoverPopup();
+}
+function panPopupIntoView(el) {
+	if (!el) return;
+	const mapRect = map.getContainer().getBoundingClientRect();
+	const r = el.getBoundingClientRect();
+	const padL = sidebarWidth() + 24, padT = 24, padR = 80, padB = 24;
+	let dx = 0, dy = 0;
+	if (r.left < mapRect.left + padL) dx = r.left - (mapRect.left + padL);
+	else if (r.right > mapRect.right - padR) dx = r.right - (mapRect.right - padR);
+	if (r.top < mapRect.top + padT) dy = r.top - (mapRect.top + padT);
+	else if (r.bottom > mapRect.bottom - padB) dy = r.bottom - (mapRect.bottom - padB);
+	if (dx || dy) map.panBy([dx, dy], { animate: true, duration: .25 });
+}
+
 // Перейти к региону (ссылка в описании, «Фракция» / «Место» в попапе):
 // включить политическую карту, долететь и открыть его попап.
 function focusRegion(id) {
@@ -640,10 +836,45 @@ function focusRegion(id) {
 }
 
 function openLocationPopup(row, { fly = true } = {}) {
+	clearTimeout(hoverTimer);
+	hoverTimer = null;
+	// Повторный клик по локации с уже открытым полным попапом — сворачиваем его.
+	if (!fly && isSameLocationFullOpen(row)) {
+		closeFullPopup();
+		return;
+	}
+	// Если уже показано hover-превью этой же локации — плавно разворачиваем его в полный попап.
+	if (!fly && hoverPopup && hoverPopup.rowId === row.id && map.hasLayer(hoverPopup.popup)) {
+		const { popup } = hoverPopup;
+		clearTimeout(hoverPopup.leaveTimer);
+		hoverPopup = null;
+		// Закрываем предыдущий полный попап и регистрируем раскрываемое превью как единственный fullPopup.
+		closeFullPopup();
+		popup.options.autoClose = true;
+		map._popup = popup;
+		fullPopup = popup;
+		const el = popup.getElement();
+		el?.classList.remove('is-leaving', 'is-hover');
+		el?.classList.add('is-opening');
+		setTimeout(() => el?.classList.remove('is-opening'), 480);
+		popupPlace = { kind: 'location', id: row.id, name: row.runame };
+		setTimeout(() => {
+			if (fullPopup === popup && map.hasLayer(popup)) {
+				popup._updateLayout?.();
+				panPopupIntoView(el);
+			}
+		}, 350);
+		return;
+	}
+	closeHoverPopup({ immediate: true });
 	const latlng = [row.lat, row.lng];
-	const shownAsQuest = markerLayerById.get(row.id)?._asQuest;
 	const open = () => {
-		openPopup(latlng, locationPopupHTML(row), { offsetY: -(shownAsQuest ? MARKER_SIZE.quest : MARKER_SIZE[row.location_type] ?? 24) / 2 });
+		const popup = openPopup(latlng, locationPopupHTML(row), {
+			offsetY: locationOffsetY(row),
+			className: 'popup is-entering is-opening',
+		});
+		const el = popup.getElement();
+		setTimeout(() => el?.classList.remove('is-entering', 'is-opening'), 480);
 		popupPlace = { kind: 'location', id: row.id, name: row.runame };
 	};
 	fly ? flyTo(latlng, open) : open();
@@ -660,8 +891,16 @@ function questIconHalf(q) {
 	return MARKER_SIZE.quest / 2;
 }
 function openQuestPopup(q, { fly = true } = {}) {
+	closeHoverPopup({ immediate: true });
 	const latlng = questLatLng(q);
-	const open = () => openPopup(latlng, questPopupHTML(q), { offsetY: -questIconHalf(q) });
+	const open = () => {
+		const popup = openPopup(latlng, questPopupHTML(q), {
+			offsetY: -questIconHalf(q),
+			className: 'popup is-entering is-opening',
+		});
+		const el = popup.getElement();
+		setTimeout(() => el?.classList.remove('is-entering', 'is-opening'), 480);
+	};
 	latlng && fly ? flyTo(latlng, open) : open();
 }
 
@@ -677,17 +916,12 @@ function iconButtonHTML({ icon, label, count, large, selected, action, key, clos
 		+ (count != null ? `<span class="btn__count">${count}</span>` : '')
 		+ `</button>`;
 }
-function statusButtonHTML(status, count) {
-	return `<button type="button" class="btn btn--icon${state.status[status] ? ' selected' : ''}" data-action="status" data-key="${status}">`
-		+ `<span class="status-icon status-icon--${status}"><img src="images/ui/status/${status}.svg" alt=""></span>`
-		+ `<span class="btn__label">${STATUS_LABEL[status]}</span><span class="btn__count">${count}</span></button>`;
-}
 function addButtonHTML(label, action, key = '') {
 	return `<button type="button" class="btn btn--icon btn--add" data-action="${action}" data-key="${esc(key)}"><span class="btn__icon"><img src="images/ui/plus.svg" alt=""></span><span class="btn__label">${label}</span></button>`;
 }
 
-// Сколько заданий сейчас выбрано статусами журнала (слух/известно/завершено).
-const visibleQuestCount = () => quests.filter(q => questVisibleBase(q) && state.status[statusGroup(q.status)]).length;
+// Сколько видимых активных заданий на карте (без завершённых/проваленных).
+const visibleQuestCount = () => quests.filter(q => questVisibleBase(q) && !isClosedStatus(q.status)).length;
 function renderLocations() {
 	const typeCount = {};
 	markers.forEach(r => { const g = TYPE_GROUP(r.location_type); typeCount[g] = (typeCount[g] || 0) + 1; });
@@ -723,96 +957,317 @@ function syncLayers() {
 	setCount('layers', `${MAP_LAYERS.filter(l => state.layers[l.key]).length}/${MAP_LAYERS.length}`);
 }
 
-// Журнал: ветки (свёрнута/раскрыта) и отдельные задания.
-function chainGroups(members) {
-	const groups = new Map();
-	[...members].sort((a, b) => (a.branch_step ?? Infinity) - (b.branch_step ?? Infinity) || byName(a, b))
-		.forEach(q => pushTo(groups, branchGroupKey(q), q));
-	return groups;
-}
-// Название «или»-группы — quest_branches.or_group_titles { метка: название }
-// (правится в окне ветки); нет — название задания, если оно в группе одно.
-function groupTitle(branch, key, list) {
-	return branch.or_group_titles?.[key] || (list.length === 1 ? list[0].runame : key);
-}
-const chainMembers = id => (questsByBranch.get(id) || []).filter(questVisibleBase);
-
-// Тело ветки (вкладки «или»-групп, чипы-задания, открытое задание) рисуется
-// всегда — раскрытие только переключает .is-open, чтобы работали переходы.
-function chainBodyHTML(branch, members) {
-	const groups = chainGroups(members);
-	const showTabs = groups.size >= 2 && [...groups.values()].some(g => g.length >= 2);
-	let html = '';
-	let chips;
-	if (showTabs) {
-		const keys = [...groups.keys()];
-		let tab = state.chainTab[branch.id];
-		if (!groups.has(tab)) tab = keys.find(k => groups.get(k).some(q => !isClosedStatus(q.status))) ?? keys[0];
-		state.chainTab[branch.id] = tab;
-		chips = groups.get(tab);
-		html += `<div class="chain__tabs">${keys.map(k => {
-			const g = groups.get(k), n = g.length, d = g.filter(q => isClosedStatus(q.status)).length;
-			return `<button type="button" class="chain-tab${k === tab ? ' selected' : ''}" data-action="chain-tab" data-id="${branch.id}" data-key="${esc(k)}">`
-				+ `<span class="chain-tab__title">${esc(groupTitle(branch, k, g))}</span>`
-				+ `<span class="chain-tab__sub">${n} ${plural(n, 'задание', 'задания', 'заданий')}${d ? ` • ${d} завершено` : ''}</span></button>`;
-		}).join('')}</div>`;
-	} else {
-		chips = [...groups.values()].flat();
+// ─── Новый дизайн журнала: ветки (.qc), группы (.qc-group), задания (.quest) ──
+const CHAR_TO_ART = { algalon: 'allagon', vein: 'vein', mane: 'griva', mitra: 'mitra', ulfric: 'ulfric' };
+function branchArtKey(branch, members = []) {
+	if (branch?.id === SECONDARY_BRANCH_ID) return 'secondary';
+	const name = String(branch?.runame || '').toLowerCase();
+	if (name.includes('вейн')) return 'vein';
+	if (name.includes('алгалон')) return 'allagon';
+	if (name.includes('грив')) return 'griva';
+	if (name.includes('митр')) return 'mitra';
+	if (name.includes('ульфрик')) return 'ulfric';
+	if (name.includes('нагаш')) return 'nagash';
+	if (name.includes('иши')) return 'krovishi';
+	const freq = {};
+	for (const q of members) {
+		for (const c of (q.characters || [])) {
+			if (CHAR_TO_ART[c]) freq[c] = (freq[c] || 0) + 1;
+		}
 	}
-	let sel = chips.find(q => q.id === state.chainQuest[branch.id]);
-	if (!sel) sel = chips.find(q => !isClosedStatus(q.status)) ?? chips[0];
-	state.chainQuest[branch.id] = sel?.id;
-	// В ветке одно задание и нет вариантов — выбирать не из чего, чипов нет.
-	if (!showTabs && chips.length === 1) return html + questCardHTML(sel);
-	html += `<div class="chain__chips">${chips.map(q =>
-		`<button type="button" class="btn${q === sel ? ' selected' : ''}${isClosedStatus(q.status) ? ' is-closed' : ''}" data-action="chain-quest" data-id="${branch.id}" data-key="${q.id}"><span class="btn__label">${esc(q.anchor_kind === 'unplaced' || !q.anchor_kind ? q.runame : questPlace(q))}</span></button>`
-	).join('')}</div>`;
-	if (sel) html += questCardHTML(sel);
-	return html;
+	const top = Object.entries(freq).sort((a, b) => b[1] - a[1])[0]?.[0];
+	return top ? CHAR_TO_ART[top] : 'secondary';
 }
-function chainHTML(branch, members) {
-	const open = state.openChainId === branch.id;
-	const { done, total } = branchProgress(members);
-	const desc = firstParagraph(branch.description);
-	return `<div class="chain${open ? ' is-open' : ''}" data-chain="${branch.id}">`
-		+ `<div class="chain__head glow" data-action="chain" data-id="${branch.id}">`
-		+ `<div class="chain__row"><p class="chain__title">${esc(branch.runame)}</p><span class="progress"><b>${done}</b>/${total}</span></div>`
-		+ (desc ? `<p class="chain__desc">${esc(desc)}</p>` : '')
-		+ `</div>`
-		+ `<div class="chain__body"><div class="chain__body-inner">${chainBodyHTML(branch, members)}</div></div>`
+
+// Сортировка: 1) невыполненные по алфавиту (ru), 2) завершённые/проваленные (без разделения по качеству) по алфавиту (ru).
+const cmpQuestOrder = (a, b) => {
+	const ad = isClosedStatus(a.status) ? 1 : 0;
+	const bd = isClosedStatus(b.status) ? 1 : 0;
+	if (ad !== bd) return ad - bd;
+	return (a.runame || '').localeCompare(b.runame || '', 'ru', { sensitivity: 'base' });
+};
+const cmpSectionOrder = (a, b) => {
+	if (a.done !== b.done) return (a.done ? 1 : 0) - (b.done ? 1 : 0);
+	return (a.title || '').localeCompare(b.title || '', 'ru', { sensitivity: 'base' });
+};
+
+function syncOverflow(el, open) {
+	if (!el) return;
+	if (open) {
+		setTimeout(() => {
+			if (el.closest('[data-quest], [data-group], [data-chain]')?.classList.contains('is-open')) {
+				el.classList.add('is-visible');
+			}
+		}, 200);
+	} else {
+		el.classList.remove('is-visible');
+	}
+}
+
+function qcActionsHTML(q) {
+	const hasMap = !!questLatLng(q);
+	return `<div class="qc-group__actions">`
+		+ `<button type="button" class="open-quest-btn" data-action="open-quest" data-id="${q.id}"><span>К заданию</span></button>`
+		+ (hasMap
+			? `<button type="button" class="map-link" data-action="focus-quest" data-id="${q.id}">`
+				+ `<img class="map-link__rose" src="images/ui/map-link-bg.svg" alt="" aria-hidden="true">`
+				+ `<span class="map-link__group"><span class="map-link__txt">На карте</span><svg class="map-link__arr"><use href="#ico-arr"/></svg></span>`
+				+ `</button>`
+			: `<button type="button" class="map-link is-disabled" disabled aria-disabled="true">`
+				+ `<span class="map-link__group"><span class="map-link__txt">На карте</span><svg class="map-link__arr"><use href="#ico-arr"/></svg></span>`
+				+ `</button>`)
 		+ `</div>`;
 }
-// Раскрыть/свернуть ветку на месте — без перерисовки, с переходами.
-function setOpenChain(id) {
-	state.openChainId = id;
-	document.querySelectorAll('.chain').forEach(c => c.classList.toggle('is-open', c.dataset.chain === id));
+function qcLocDropdownHTML(variants, sel, pickKey) {
+	const place = questPlace(sel);
+	if (variants.length <= 1) {
+		return `<div class="loc-dd"><span class="loc-trigger loc-trigger--static"><span class="loc-trigger__name">${esc(place)}</span></span></div>`;
+	}
+	const sorted = [...variants].sort((a, b) => questPlace(a).localeCompare(questPlace(b), 'ru', { sensitivity: 'base' }));
+	return `<div class="loc-dd" data-dd="${esc(pickKey)}">`
+		+ `<button type="button" class="loc-trigger" data-action="qc-loc-toggle">`
+		+ `<span class="loc-trigger__name">${esc(place)}</span>`
+		+ `<svg class="loc-trigger__chev"><use href="#ico-chev"/></svg>`
+		+ `</button>`
+		+ `<div class="loc-menu">${sorted.map(v =>
+			`<button type="button" class="loc-menu__item${v.id === sel.id ? ' is-selected' : ''}" data-action="qc-loc-pick" data-key="${esc(pickKey)}" data-id="${v.id}">`
+			+ `<span>${esc(questPlace(v))}</span></button>`
+		).join('')}</div>`
+		+ `</div>`;
 }
-// Раскрыть/свернуть ветку, прокручивая журнал в такт — одним движением:
-// — раскрытая ветка, не помещающаяся в видимую часть, докручивается в вид:
-//   целиком, а если она выше видимой части — от начала;
-// — при сворачивании, если журнал укорачивается снизу, прокрутка уменьшается
-//   вместе с ним — сами, а не «упором» браузера (тот поджимает её целыми
-//   пикселями и спорит с «якорем» прокрутки — отсюда рывки).
-// Цель — по итоговой раскладке (у раскрытой ветки рамка тоньше, текст
-// переносится иначе — прикидкой не посчитать): её меряем на невидимой копии
-// списка (measureJournal), живые переходы не трогаем — прерванная анимация
-// продолжается с того же места. Доля прокрутки равна доле раскрытия/
-// сворачивания тела ведущей ветки — тайминг тот же, что у CSS-перехода.
-let chainScrollRun = 0; // новый клик останавливает прокрутку от прежнего
-function switchChain(nextId) {
+function pickVariant(variants, pickKey, groupDone = false) {
+	const saved = state.locPick[pickKey];
+	let sel = saved ? variants.find(v => v.id === saved) : null;
+	if (!sel) {
+		sel = groupDone
+			? (variants.find(v => isClosedStatus(v.status)) ?? variants[0])
+			: (variants.find(v => !isClosedStatus(v.status)) ?? variants[0]);
+	}
+	return sel;
+}
+function closeAllLocDropdowns(except = null) {
+	document.querySelectorAll('[data-dd].is-open').forEach(dd => {
+		if (dd !== except) dd.classList.remove('is-open');
+	});
+}
+
+// Схлопывает задания с одинаковым названием (разные локации одного задания) в одну запись
+function groupQuestVariants(qs) {
+	const map = new Map();
+	for (const q of qs) {
+		const norm = searchWords(q.runame).join('') || q.id;
+		if (!map.has(norm)) map.set(norm, []);
+		map.get(norm).push(q);
+	}
+	return [...map.values()].map(variants => {
+		const done = variants.some(v => v.status === 'done');
+		const failed = !done && variants.every(v => v.status === 'failed');
+		const closed = done || failed;
+		const title = variants[0].runame;
+		return { title, variants, done, failed, closed };
+	}).sort((a, b) => {
+		if (a.closed !== b.closed) return (a.closed ? 1 : 0) - (b.closed ? 1 : 0);
+		return (a.title || '').localeCompare(b.title || '', 'ru', { sensitivity: 'base' });
+	});
+}
+
+function qcQuestCardHTML(entry, { open = false, branchId = '', secKey = '' } = {}) {
+	const variants = entry.variants;
+	const pickKey = `${branchId}|${secKey}|q:${variants[0].id}`;
+	const q = pickVariant(variants, pickKey, entry.closed);
+	const isDone = entry.done;
+	const isFailed = entry.failed;
+	const cls = `quest${isDone ? ' is-done' : ''}${isFailed ? ' is-failed' : ''}${open ? ' is-open' : ''}`;
+	const desc = q.short_description || firstParagraph(q.description);
+	const outCls = isFailed ? 'quest__outcome--failed' : 'quest__outcome--done';
+	return `<article class="${cls}" data-quest="${q.id}" data-pick-key="${esc(pickKey)}"${state.isAdmin ? ` data-drag-quest="${q.id}"` : ''}>`
+		+ `<div class="quest__inner">`
+		+ `<div class="quest__head" data-action="qc-quest" data-id="${q.id}">`
+		+ `<button type="button" class="quest__head-row" aria-expanded="${open}">`
+		+ `<span class="quest__chev"></span><span class="quest__title">${esc(entry.title)}</span>`
+		+ `</button>`
+		+ `<div class="quest__loc">${qcLocDropdownHTML(variants, q, pickKey)}</div>`
+		+ `</div>`
+		+ `<div class="quest__body"><div class="quest__body-in${open ? ' is-visible' : ''}"><div class="quest__content">`
+		+ (desc ? `<p class="quest__desc">${esc(desc)}</p>` : '')
+		+ (q.outcome ? `<p class="quest__outcome ${outCls}">${renderInline(q.outcome)}</p>` : '')
+		+ `<div class="qc-divider"></div>`
+		+ qcActionsHTML(q)
+		+ `<div class="qc-divider"></div>`
+		+ `</div></div></div>`
+		+ `</div></article>`;
+}
+
+const SECONDARY_BRANCH_ID = '__secondary__';
+const SECONDARY_BRANCH = { id: SECONDARY_BRANCH_ID, runame: 'Второстепенные задания', description: '' };
+
+function chainMembers(id) {
+	if (id === SECONDARY_BRANCH_ID) {
+		return quests.filter(q => questVisibleBase(q) && (!q.branch_id || !branchById.has(q.branch_id)));
+	}
+	return (questsByBranch.get(id) || []).filter(questVisibleBase);
+}
+
+// Секции ветки: именованные группы и прямые задания (каждое прямое задание / набор локаций — отдельная группа).
+// Сортировка: невыполненные по алфавиту, затем выполненные по алфавиту.
+function chainSections(branch, members) {
+	const list = (branch.id === SECONDARY_BRANCH_ID ? [] : (groupsByBranch.get(branch.id) || []))
+		.map(g => {
+			const qs = members.filter(q => q.group_id === g.id).sort(cmpQuestOrder);
+			if (!qs.length) return null;
+			const closed = g.require_all ? qs.every(q => isClosedStatus(q.status)) : qs.some(q => isClosedStatus(q.status));
+			const failed = closed && qs.every(q => q.status === 'failed');
+			const entries = groupQuestVariants(qs);
+			return { key: `g:${g.id}`, title: g.title, description: g.description || '', quests: qs, entries, done: closed && !failed, failed, closed };
+		})
+		.filter(Boolean);
+	const direct = branch.id === SECONDARY_BRANCH_ID ? members : members.filter(q => !q.group_id);
+	for (const entry of groupQuestVariants(direct)) {
+		list.push({
+			key: `q:${entry.variants[0].id}`,
+			title: entry.title,
+			description: '',
+			quests: entry.variants,
+			entries: [entry],
+			done: entry.done,
+			failed: entry.failed,
+			closed: entry.closed,
+		});
+	}
+	return list.sort((a, b) => {
+		if (a.closed !== b.closed) return (a.closed ? 1 : 0) - (b.closed ? 1 : 0);
+		return (a.title || '').localeCompare(b.title || '', 'ru', { sensitivity: 'base' });
+	});
+}
+
+function chainGroupHTML(sec, branchId, artKey, isOpen, openQuestId) {
+	// Если в группе несколько РАЗНЫХ заданий — рендерим .has-quests со списком карточек .quest.
+	// Локация (+ счётчик выполненных для has-quests) всегда в шапке .qc-group__top (4214:2904).
+	const multi = sec.entries.length > 1;
+	const cls = `qc-group${sec.done ? ' is-done' : ''}${sec.failed ? ' is-failed' : ''}${isOpen ? ' is-open' : ''}${multi ? ' has-quests' : ''}`;
+	let locHTML = '';
+	let inner = '';
+	if (multi) {
+		const places = [...new Set(sec.quests.map(questPlace))];
+		const doneCnt = sec.entries.filter(e => e.closed).length;
+		const placeLabel = `${places.length === 1 ? places[0] : 'Несколько мест'} • ${doneCnt}/${sec.entries.length}`;
+		locHTML = `<div class="loc-dd"><span class="loc-trigger loc-trigger--static"><span class="loc-trigger__name">${esc(placeLabel)}</span></span></div>`;
+		if (sec.description) inner += `<p class="qc-group__desc">${esc(sec.description)}</p>`;
+		inner += sec.entries.map(entry =>
+			qcQuestCardHTML(entry, { open: entry.variants.some(v => v.id === openQuestId), branchId, secKey: sec.key })
+		).join('');
+	} else {
+		const variants = sec.entries[0].variants;
+		const pickKey = `${branchId}|${sec.key}`;
+		const q = pickVariant(variants, pickKey, sec.closed);
+		const desc = sec.description || q.short_description || firstParagraph(q.description);
+		const outCls = q.status === 'failed' ? 'quest__outcome--failed' : 'quest__outcome--done';
+		locHTML = qcLocDropdownHTML(variants, q, pickKey);
+		if (desc) inner += `<p class="qc-group__desc">${esc(desc)}</p>`;
+		if (q.outcome) inner += `<p class="quest__outcome ${outCls}">${renderInline(q.outcome)}</p>`;
+		inner += `<div class="qc-divider"></div>` + qcActionsHTML(q) + `<div class="qc-divider"></div>`;
+	}
+	return `<div class="${cls}" data-group="${esc(sec.key)}" data-branch="${branchId}">`
+		+ `<div class="qc-group__top" data-action="qc-group" data-id="${branchId}" data-key="${esc(sec.key)}">`
+		+ `<button type="button" class="qc-group__hdr" aria-expanded="${isOpen}">`
+		+ `<span class="qc-group__title">${esc(sec.title)}</span>`
+		+ `</button>`
+		+ locHTML
+		+ `</div>`
+		+ `<div class="qc-group__body"><div class="qc-group__body-in${isOpen ? ' is-visible' : ''}"><div class="qc-group__content">${inner}</div></div></div>`
+		+ `</div>`;
+}
+
+function chainBodyHTML(branch, members) {
+	const artKey = branchArtKey(branch, members);
+	const openQuestId = state.chainQuest[branch.id] ?? null;
+	// Если у ветки нет ни одной группы с заданиями (например, «Второстепенные задания»
+	// или «Собрать книги Нагаша») — пропускаем уровень групп и рендерим карточки заданий напрямую.
+	const hasGroups = branch.id !== SECONDARY_BRANCH_ID
+		&& (groupsByBranch.get(branch.id) || []).some(g => members.some(q => q.group_id === g.id));
+	if (!hasGroups) {
+		const entries = groupQuestVariants(members);
+		return `<div class="chain-tabs chain-tabs--quests" data-tabs="${branch.id}">`
+			+ entries.map(entry =>
+				qcQuestCardHTML(entry, { artKey, open: entry.variants.some(v => v.id === openQuestId), branchId: branch.id, secKey: 'flat' })
+			).join('')
+			+ `</div>`;
+	}
+	const sections = chainSections(branch, members);
+	const openTab = state.chainTab[branch.id] ?? null;
+	return `<div class="chain-tabs" data-tabs="${branch.id}">`
+		+ sections.map(s => chainGroupHTML(s, branch.id, artKey, s.key === openTab, openQuestId)).join('')
+		+ `</div>`;
+}
+
+function chainHTML(branch, members) {
+	const open = state.openChainId === branch.id;
+	const { done, total } = branchProgress(branch, members);
+	const descHTML = firstParagraphHTML(branch.description);
+	const artKey = branchArtKey(branch, members);
+	return `<section class="qc${open ? ' is-open' : ''}" data-chain="${branch.id}">`
+		+ `<div class="qc__top">`
+		+ `<div class="qc__art"><img src="images/ui/ill-${artKey}.svg" alt=""></div>`
+		+ `<button type="button" class="qc__header" data-action="chain" data-id="${branch.id}" aria-expanded="${open}">`
+		+ `<span class="qc__title">${esc(branch.runame)}</span>`
+		+ `<span class="qc__count"><span class="qc__hex"><b><span class="qc__hex-sh" aria-hidden="true"></span>${done}/${total}</b></span></span>`
+		+ `</button>`
+		+ (descHTML ? `<div class="qc__desc-wrap"><div class="qc__desc-in"><p class="qc__desc">${descHTML}</p></div></div>` : '')
+		+ `</div>`
+		+ `<div class="qc__body"><div class="qc__body-in${open ? ' is-visible' : ''}">${chainBodyHTML(branch, members)}</div></div>`
+		+ `</section>`;
+}
+
+// Сброс всех карточек заданий внутри группы
+function collapseQuestsIn(container) {
+	container.querySelectorAll('[data-quest].is-open').forEach(q => {
+		q.classList.remove('is-open');
+		q.querySelector('[data-action="qc-quest"]')?.setAttribute('aria-expanded', 'false');
+		syncOverflow(q.querySelector('.quest__body-in'), false);
+	});
+}
+
+// Закрыть группу (сброс открытых карточек внутри)
+function closeGroupEl(grp) {
+	syncOverflow(grp.querySelector('.qc-group__body-in'), false);
+	grp.classList.remove('is-open');
+	grp.querySelector('.qc-group__hdr')?.setAttribute('aria-expanded', 'false');
+	collapseQuestsIn(grp);
+}
+
+// Раскрыть/свернуть ветку на месте — без перерисовки, с переходами.
+// При открытии ветки все группы и задания внутри остаются свёрнутыми (кроме preserveGroup при переходе из попапа).
+function setOpenChain(id, { preserveGroup = false } = {}) {
+	state.openChainId = id;
+	document.querySelectorAll('.qc[data-chain]').forEach(c => {
+		const isOpen = c.dataset.chain === id;
+		c.classList.toggle('is-open', isOpen);
+		c.querySelector('.qc__header')?.setAttribute('aria-expanded', String(isOpen));
+		syncOverflow(c.querySelector('.qc__body-in'), isOpen);
+		if (isOpen && !preserveGroup) {
+			c.querySelectorAll('[data-tabs] > [data-group]').forEach(g => closeGroupEl(g));
+			collapseQuestsIn(c);
+			delete state.chainTab[id];
+			delete state.chainQuest[id];
+		}
+	});
+}
+
+let chainScrollRun = 0;
+function switchChain(nextId, opts = {}) {
 	const run = ++chainScrollRun;
 	const prevId = state.openChainId;
 	const scroller = sectionEls.journal.querySelector('.sb-section__inner');
-	const chainEl = cid => cid ? scroller.querySelector(`.chain[data-chain="${CSS.escape(cid)}"]`) : null;
+	const chainEl = cid => cid ? scroller.querySelector(`.qc[data-chain="${CSS.escape(cid)}"]`) : null;
 	const chain = chainEl(nextId);
-	const leadId = chain ? nextId : prevId; // тело этой ветки задаёт такт прокрутки
+	const leadId = chain ? nextId : prevId;
 	const lead = chainEl(leadId);
-	if (!lead) { setOpenChain(nextId); return; }
-	const body = lead.querySelector('.chain__body');
+	if (!lead) { setOpenChain(nextId, opts); return; }
+	const body = lead.querySelector('.qc__body');
 	const bodyFrom = body.getBoundingClientRect().height;
 	const s0 = scroller.scrollTop;
 	const view = scroller.clientHeight;
-	const final = measureJournal(scroller, nextId, leadId);
+	const final = measureJournal(scroller, nextId, leadId, opts);
 	const bodyTo = final.leadBody;
 	let s1 = s0;
 	if (chain) {
@@ -822,14 +1277,14 @@ function switchChain(nextId) {
 	}
 	s1 = Math.max(0, Math.min(s1, final.contentHeight - view));
 
-	scroller.style.overflowAnchor = 'none'; // вид держим сами, без «якоря» браузера
-	setOpenChain(nextId);
+	scroller.style.overflowAnchor = 'none';
+	setOpenChain(nextId, opts);
 	const ms = animDuration() * 1000;
 	const done = () => { if (run !== chainScrollRun) return; scroller.scrollTop = s1; scroller.style.overflowAnchor = ''; };
 	if (!ms) { done(); return; }
-	if (Math.abs(bodyTo - bodyFrom) < 1) { scroller.style.overflowAnchor = ''; scroller.scrollTo({ top: s1, behavior: 'smooth' }); return; } // уже раскрыта
+	if (Math.abs(bodyTo - bodyFrom) < 1) { scroller.style.overflowAnchor = ''; scroller.scrollTo({ top: s1, behavior: 'smooth' }); return; }
 	const t0 = performance.now();
-	const fallback = setTimeout(done, ms + 150); // если кадры не идут (вкладка скрыта)
+	const fallback = setTimeout(done, ms + 150);
 	const step = () => {
 		if (run !== chainScrollRun) return;
 		const k = Math.min(1, Math.max(0, (body.getBoundingClientRect().height - bodyFrom) / (bodyTo - bodyFrom)));
@@ -839,90 +1294,72 @@ function switchChain(nextId) {
 	};
 	requestAnimationFrame(step);
 }
-// Итоговая раскладка журнала: невидимая копия списка рядом с настоящим, той
-// же ширины, с раскрытой веткой nextId. Возвращает положение и высоту этой
-// ветки, высоту тела ведущей ветки и полную высоту содержимого.
-function measureJournal(scroller, nextId, leadId) {
+
+function measureJournal(scroller, nextId, leadId, { preserveGroup = false } = {}) {
 	const probe = scroller.cloneNode(true);
-	probe.querySelectorAll('.chain').forEach(c => c.classList.toggle('is-open', c.dataset.chain === nextId));
+	probe.querySelectorAll('.qc[data-chain]').forEach(c => {
+		const isOpen = c.dataset.chain === nextId;
+		c.classList.toggle('is-open', isOpen);
+		if (isOpen && !preserveGroup) {
+			c.querySelectorAll('[data-tabs] > [data-group]').forEach(g => {
+				g.classList.remove('is-open');
+				g.querySelectorAll('[data-quest].is-open').forEach(q => q.classList.remove('is-open'));
+			});
+			c.querySelectorAll('[data-quest].is-open').forEach(q => q.classList.remove('is-open'));
+		}
+	});
 	probe.style.cssText = `position:absolute; top:0; left:0; box-sizing:border-box; width:${scroller.offsetWidth}px; height:auto; visibility:hidden; pointer-events:none;`;
 	scroller.after(probe);
 	const origin = probe.getBoundingClientRect().top;
-	const chainRect = nextId ? probe.querySelector(`.chain[data-chain="${CSS.escape(nextId)}"]`)?.getBoundingClientRect() : null;
+	const chainRect = nextId ? probe.querySelector(`.qc[data-chain="${CSS.escape(nextId)}"]`)?.getBoundingClientRect() : null;
 	const result = {
 		top: chainRect ? chainRect.top - origin : 0,
 		height: chainRect?.height ?? 0,
-		leadBody: probe.querySelector(`.chain[data-chain="${CSS.escape(leadId)}"] .chain__body`)?.getBoundingClientRect().height ?? 0,
+		leadBody: probe.querySelector(`.qc[data-chain="${CSS.escape(leadId)}"] .qc__body`)?.getBoundingClientRect().height ?? 0,
 		contentHeight: probe.scrollHeight,
 	};
 	probe.remove();
 	return result;
 }
-// Вкладка или чип внутри ветки — обновляется только её тело. Ряды кнопок с
-// тем же набором (вкладки; чипы той же группы) — на месте, чтобы была видна
-// анимация выбора; остальное (другие чипы, карточка задания) заменяется.
+
 function refreshChainBody(id) {
-	const el = document.querySelector(`.chain[data-chain="${CSS.escape(id)}"] .chain__body-inner`);
-	const branch = branchById.get(id);
+	const el = document.querySelector(`.qc[data-chain="${CSS.escape(id)}"] .qc__body-in`);
+	const branch = id === SECONDARY_BRANCH_ID ? SECONDARY_BRANCH : branchById.get(id);
 	if (!el || !branch) return;
-	const next = document.createElement('div');
-	next.innerHTML = chainBodyHTML(branch, chainMembers(id));
-	const keys = row => [...row.children].map(b => b.dataset.key).join('\n');
-	const oldParts = [...el.children], newParts = [...next.children];
-	if (oldParts.length !== newParts.length || oldParts.some((p, i) => p.className !== newParts[i].className)) {
-		el.replaceChildren(...newParts);
-		return;
-	}
-	oldParts.forEach((part, i) => {
-		const fresh = newParts[i];
-		const isRow = part.matches('.chain__tabs, .chain__chips');
-		if (isRow && keys(part) === keys(fresh)) [...part.children].forEach((b, j) => {
-			const f = fresh.children[j];
-			b.className = f.className;
-			if (b.innerHTML !== f.innerHTML) b.innerHTML = f.innerHTML; // подписи могли смениться
-		});
-		else part.replaceWith(fresh);
-	});
+	el.innerHTML = chainBodyHTML(branch, chainMembers(id));
 }
+
 function renderJournal() {
 	const visible = quests.filter(questInJournal);
 	const entries = [];
 	const seenBranch = new Set();
+	let hasSecondary = false;
 	for (const q of visible) {
 		if (q.branch_id && branchById.has(q.branch_id)) {
 			if (seenBranch.has(q.branch_id)) continue;
 			seenBranch.add(q.branch_id);
 			const b = branchById.get(q.branch_id);
 			const members = chainMembers(b.id);
-			entries.push({ name: b.runame, chain: true, html: () => chainHTML(b, members) });
+			const prog = branchProgress(b, members);
+			const done = prog.total > 0 && prog.done >= prog.total;
+			entries.push({ name: b.runame, secondary: false, done, html: () => chainHTML(b, members) });
 		} else {
-			entries.push({ name: q.runame, chain: false, html: () => questCardHTML(q) });
+			hasSecondary = true;
 		}
 	}
-	// Базовое правило (прототип и сайт): сначала задания без ветки, потом
-	// ветки; внутри — по алфавиту.
-	entries.sort((a, b) => (a.chain - b.chain) || a.name.localeCompare(b.name, 'ru'));
-
-	const counts = { rumor: 0, known: 0, done: 0 };
-	quests.filter(questPasses).forEach(q => { const g = statusGroup(q.status); if (g in counts) counts[g]++; });
-	const statuses = (state.isAdmin ? ['rumor'] : []).concat(['known', 'done']);
-	const listHTML = entries.length ? entries.map(e => e.html()).join('') : emptyHTML();
-	// Кнопки статусов — на месте, если их набор тот же (иначе не видна анимация
-	// выбора); список перерисовывается.
-	const row = sectionEls.journal.querySelector('.journal > .btn-row');
-	const btns = row ? [...row.querySelectorAll('[data-action="status"]')] : [];
-	if (btns.length && btns.map(b => b.dataset.key).join() === statuses.join()) {
-		btns.forEach(b => {
-			b.classList.toggle('selected', state.status[b.dataset.key]);
-			b.querySelector('.btn__count').textContent = counts[b.dataset.key];
-		});
-		sectionEls.journal.querySelector('.journal__list').innerHTML = listHTML;
-	} else {
-		setContent('journal', `<div class="journal">`
-			+ `<div class="btn-row">${statuses.map(s => statusButtonHTML(s, counts[s])).join('')}${state.isAdmin ? addButtonHTML('Новое задание', 'new-quest') : ''}</div>`
-			+ `<div class="journal__list">${listHTML}</div>`
-			+ `</div>`);
+	// Сначала невыполненные ветки по алфавиту, затем выполненные по алфавиту;
+	// «Второстепенные задания» (все задания без ветки) — всегда в самом конце.
+	entries.sort((a, b) => (a.done - b.done) || a.name.localeCompare(b.name, 'ru', { sensitivity: 'base' }));
+	if (hasSecondary) {
+		const members = chainMembers(SECONDARY_BRANCH_ID);
+		entries.push({ name: SECONDARY_BRANCH.runame, secondary: true, done: false, html: () => chainHTML(SECONDARY_BRANCH, members) });
 	}
+
+	const listHTML = entries.length ? entries.map(e => e.html()).join('') : emptyHTML();
+	setContent('journal', `<div class="journal">`
+		+ (state.isAdmin ? `<div class="btn-row">${addButtonHTML('Новое задание', 'new-quest')}</div>` : '')
+		+ `<div class="journal__list">${listHTML}</div>`
+		+ `</div>`);
 	setCount('journal', String(visible.length));
 }
 
@@ -964,7 +1401,7 @@ function factionHTML(f) {
 		+ `<div class="faction__top">`
 		+ (f.image ? `<img class="faction__emblem" src="${esc(f.image)}" alt="">` : '')
 		+ `<div class="faction__titles"><div class="faction__name-row">`
-		+ `<p class="faction__name">${esc(f.runame)}${state.isAdmin ? `<img class="faction__edit" src="images/ui/edit.svg" alt="" title="Редактировать" data-action="edit-faction" data-id="${f.id}">` : ''}</p>`
+		+ `<p class="faction__name">${esc(f.runame)}${state.isAdmin ? `<img class="faction__edit" src="images/ui/edit.png" alt="" title="Редактировать" data-action="edit-faction" data-id="${f.id}">` : ''}</p>`
 		+ `<span class="faction__score"><b>${score}</b>/10</span></div>`
 		+ `<p class="faction__title">${esc(f.title || '—')}</p></div></div>`
 		+ `<div class="faction__bars">${Array.from({ length: 10 }, (_, i) => `<span class="faction__bar${i < score ? ' is-on' : ''}"></span>`).join('')}</div>`
@@ -1017,11 +1454,13 @@ function syncSearchFilters() {
 function focusFoundQuests() {
 	if (!searchActive()) return;
 	for (const id of questsByBranch.keys()) {
-		const found = [...chainGroups(chainMembers(id)).values()].flat().filter(questPasses);
+		const branch = branchById.get(id);
+		if (!branch) continue;
+		const found = chainSections(branch, chainMembers(id)).flatMap(s => s.quests).filter(questPasses);
 		if (!found.length || found.some(q => q.id === state.chainQuest[id])) continue;
 		const pick = found.find(q => !isClosedStatus(q.status)) ?? found[0];
 		state.chainQuest[id] = pick.id;
-		state.chainTab[id] = branchGroupKey(pick);
+		state.chainTab[id] = branchTabKey(pick);
 	}
 }
 
@@ -1132,15 +1571,28 @@ const forms = (() => {
 			+ `</select><button type="button" class="input select__trigger"${id ? ` id="${id}"` : ''}>`
 			+ `<span class="select__label">${esc(cur?.label)}</span><span class="select__chevron"></span></button></div>`;
 	}
-	const TOOLBAR = [['p', 'Абзац'], ['quote', 'Цитата'], ['link', 'Ссылка на локацию, провинцию или фракцию'], '|',
+	// Полный тулбар — для описаний заданий и локаций; урезанный — только для ветки.
+	const TOOLBAR = [['quote', 'Цитата'], ['link', 'Ссылка на локацию, провинцию или фракцию'], '|',
 		['b', 'Жирный (Ctrl+B)'], ['i', 'Курсив (Ctrl+I)'], ['clear', 'Убрать разметку'], '|',
 		['left', 'По левому краю'], ['center', 'По центру'], ['right', 'По правому краю']];
+	const TOOLBAR_COMPACT = [['link', 'Ссылка на локацию, провинцию или фракцию'], '|',
+		['b', 'Жирный (Ctrl+B)'], ['i', 'Курсив (Ctrl+I)'], ['clear', 'Убрать разметку']];
 	// expand — кнопка «в большое окно» (у поля в самом окне её нет).
-	function editorHTML({ id, name, value = '', placeholder = '', expand = true }) {
+	function editorHTML({ id, name, value = '', placeholder = '', expand = true, compact = false }) {
+		const bar = compact ? TOOLBAR_COMPACT : TOOLBAR;
+		// Кнопки группируются по «|»: каждая группа — по центру своей ячейки
+		// (как в макете), между группами — разделитель на всю высоту панели.
+		const groups = [[]];
+		for (const t of bar) {
+			if (t === '|') groups.push([]);
+			else groups[groups.length - 1].push(t);
+		}
+		const btn = t => `<button type="button" class="editor__btn" data-format="${t[0]}" title="${t[1]}">${icon(t[0])}</button>`;
+		const group = list => `<span class="editor__group">${list.map(btn).join('')}</span>`;
+		const expandGroup = `<span class="editor__group"><button type="button" class="editor__btn editor__btn--expand" data-expand title="Открыть в большом окне">${icon('expand')}</button></span>`;
 		return `<div class="editor"><div class="editor__toolbar">`
-			+ TOOLBAR.map(t => t === '|' ? '<span class="editor__sep"></span>'
-				: `<button type="button" class="editor__btn" data-format="${t[0]}" title="${t[1]}">${icon(t[0])}</button>`).join('')
-			+ (expand ? `<button type="button" class="editor__btn editor__btn--expand" data-expand title="Открыть в большом окне">${icon('expand')}</button>` : '')
+			+ groups.map(group).join('<span class="editor__sep"></span>')
+			+ (expand ? `<span class="editor__sep"></span>${expandGroup}` : '')
 			+ `</div><textarea class="editor__area"${id ? ` id="${id}"` : ''}${name ? ` name="${name}"` : ''} placeholder="${esc(placeholder)}">${esc(value)}</textarea></div>`;
 	}
 	function scoreHTML({ name, value = 0, rep = 'neutral' }) {
@@ -1305,12 +1757,6 @@ const forms = (() => {
 	}
 	const stripFormatting = s => s.replace(/<[^>]+>/g, '').replace(/\*\*([^*]*)\*\*/g, '$1').replace(/_([^_]*)_/g, '$1').replace(/^\s*>\s?/gm, '');
 	const FORMATS = {
-		p(area) {
-			const { selectionStart: a, selectionEnd: b, value } = area;
-			area.value = value.slice(0, a) + '\n\n' + value.slice(b);
-			area.focus();
-			area.setSelectionRange(a + 2, a + 2);
-		},
 		quote(area) {
 			const { selectionStart: a, selectionEnd: b, value } = area;
 			const sel = value.slice(a, b);
@@ -1379,10 +1825,10 @@ const forms = (() => {
 	// Закрывается кнопкой [data-dialog-close], Esc или кликом мимо коробки
 	// (если не modal). Окна могут идти одно поверх другого.
 	const dialogs = [];
-	function dialog({ title, body, foot = '', wide = false, modal = false, onClose }) {
+	function dialog({ title, body, foot = '', wide = false, modal = false, onClose, className = '' }) {
 		const el = document.createElement('div');
 		el.className = 'dialog';
-		el.innerHTML = `<div class="dialog__box${wide ? ' dialog__box--wide' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">`
+		el.innerHTML = `<div class="dialog__box${wide ? ' dialog__box--wide' : ''}${className ? ` ${className}` : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">`
 			+ `<p class="dialog__title">${esc(title)}</p><div class="dialog__body">${body}</div>`
 			+ (foot ? `<div class="dialog__foot">${foot}</div>` : '') + `</div>`;
 		document.body.appendChild(el);
@@ -1547,7 +1993,6 @@ forms.lists.factionRegions = () => sortRu(regionsFactions.features.map(f => f.pr
 forms.lists.factions = () => sortRu(markers.map(r => r.faction));
 forms.lists.locations = () => sortRu(markers.map(r => r.runame));
 forms.lists.branches = () => sortRu(branches.map(b => b.runame));
-forms.lists.orGroups = () => sortRu(quests.map(q => q.branch_or_group));
 forms.links = () => [
 	{ group: 'Локации', type: 'loc', items: [...markers].sort(byName).map(r => ({ id: r.id, label: r.runame, sub: r.province })) },
 	{ group: 'Провинции', type: 'province', items: regionsProvinces.features.map(f => ({ id: f.properties.id, label: f.properties.name })).sort((a, b) => a.label.localeCompare(b.label, 'ru')) },
@@ -1597,7 +2042,6 @@ const EDITORS = {
 	marker: {
 		newTitle: 'Новая локация', title: 'Локация', table: 'markers', list: () => markers,
 		html(r) {
-			edit.systemTraits = (r.traits || []).filter(t => !TRAITS.some(x => x.key === t));
 			edit.provinceAuto = !r.province;
 			return inputField({ name: 'runame', label: 'Название (рус.)', value: r.runame, required: true })
 				+ inputField({ name: 'engname', label: 'Название (англ.)', value: r.engname })
@@ -1606,17 +2050,14 @@ const EDITORS = {
 				+ inputField({ name: 'province', label: 'Провинция', value: r.province, placeholder: 'Название провинции', combo: 'provinces', hint: 'Если не задана — подставится по координатам' })
 				+ selectField({ name: 'location_type', label: 'Тип', value: r.location_type ?? 'city', options: LOCATION_TYPE_OPTIONS })
 				+ `<div class="field"><p class="field__label">Особенности</p>${togglesHTML({ group: 'traits', items: iconItems(TRAITS), selected: r.traits || [] })}</div>`
-				+ `<div class="field">${fieldLabel('Системные особенности', 'f-system-trait')}<div class="chip-row" id="f-chips"></div>`
-				+ `<div class="field__add"><input type="text" class="input" id="f-system-trait" placeholder="Новая особенность…" autocomplete="off">`
-				+ `<button type="button" class="input-btn" data-action="chip-add" title="Добавить">${forms.icon('plus')}</button></div></div>`
 				+ imageFieldHTML(r)
+				+ inputField({ name: 'image_credit', label: 'Автор / источник изображения', value: r.image_credit, placeholder: 'Например: Art by …', hint: 'Отображается небольшим текстом под раскрытой картинкой' })
 				+ `<div class="field">${fieldLabel('Координаты', null, true)}${coordsHTML(r.lng, r.lat)}${hintHTML('Кликните по карте или перетащите метку')}</div>`
 				// у локаций, что были в проекте до админки, — «как было» (default_data)
 				+ (r.is_default ? `<div class="field"><button type="button" class="btn btn--action" data-action="edit-revert"><span class="btn__label">Восстановить по умолчанию</span></button>`
 					+ `${hintHTML('Какой локация была в проекте изначально — сначала покажет отличия')}</div>` : '');
 		},
 		init(r) {
-			renderSystemTraits();
 			if (r.image) loadCropImage(r.image, r.image_view);
 			if (r.lat != null) setDraft(L.latLng(r.lat, r.lng), { pan: true });
 		},
@@ -1638,9 +2079,10 @@ const EDITORS = {
 				faction: f.faction.value.trim(),
 				province: f.province.value.trim() || detectProvinceAt(ll.lat, ll.lng),
 				location_type: f.location_type.value,
-				traits: [...selectedKeys('traits'), ...edit.systemTraits],
+				traits: selectedKeys('traits'),
 				image: image.url,
 				image_view: image.url ? view : null,
+				image_credit: image.url ? (f.image_credit.value.trim() || null) : null,
 				lat: ll.lat, lng: ll.lng,
 			});
 			if (!res.ok) return `Не удалось сохранить: ${res.message}`;
@@ -1658,18 +2100,18 @@ const EDITORS = {
 			return inputField({ name: 'runame', label: 'Название', value: q.runame, required: true })
 				+ textareaField({ name: 'short_description', label: 'Краткое описание', value: q.short_description, placeholder: 'Текст для попапа локации / провинции' })
 				+ editorField({ name: 'description', label: 'Описание', value: q.description })
+				+ `<div class="field"><p class="field__label">Слухи</p>`
+				+ `<div class="rumor-list" data-rumor-list>${(Array.isArray(q.rumors) ? q.rumors : []).map(r => rumorRowHTML(r)).join('')}</div>`
+				+ `<button type="button" class="btn btn--ghost rumor-add-btn" data-action="add-rumor">+ Добавить слух</button>`
+				+ `${hintHTML('Каждый слух — отдельным пунктом в попапе задания. Поддерживается **жирный** и *курсив*.')}</div>`
 				+ selectField({ name: 'status', label: 'Статус', value: STATUS_LABEL[q.status] ? q.status : 'rumor', options: STATUS_OPTIONS })
-				+ textareaField({ name: 'outcome', label: 'Последствия', value: q.outcome, placeholder: 'Чем закончилось задание',
-					hint: 'В карточке и попапе — под описанием, полоса цвета статуса' })
+				+ `<div class="field">${fieldLabel('Последствия', 'f-outcome')}${forms.editorHTML({ id: 'f-outcome', name: 'outcome', value: q.outcome ?? '', compact: true })}`
+				+ `${hintHTML('В карточке и попапе — под описанием; поддерживаются ссылки на локации и регионы')}</div>`
 				+ `<div class="field"><p class="field__label">Персонажи</p>${togglesHTML({ group: 'characters', items: iconItems(CHARACTERS), selected: q.characters || [] })}</div>`
 				+ `<div class="field">${fieldLabel('Ветка заданий', 'f-branch')}<div class="field__add">`
 				+ `<input type="text" class="input" id="f-branch" name="branch" value="${esc(branch)}" placeholder="Без ветки" autocomplete="off" data-combo="branches">`
-				+ `<button type="button" class="input-btn" data-action="branch-dialog" title="Ветка: название, описание, названия вариантов"><img src="images/ui/edit.svg" alt=""></button></div>`
+				+ `<button type="button" class="input-btn" data-action="branch-dialog" title="Ветка: название, описание, группы заданий"><img src="images/ui/edit.png" alt=""></button></div>`
 				+ `${hintHTML('Такой ветки нет — при сохранении будет создана новая', 'f-branch-new')}</div>`
-				+ `<div class="field" id="f-branch-extra"${branch ? '' : ' hidden'}><div class="field__pair">`
-				+ inputField({ name: 'branch_step', label: 'Шаг в ветке', type: 'number', value: q.branch_step, placeholder: 'Необязательно' })
-				+ inputField({ name: 'branch_or_group', label: 'Группа «или»', value: q.branch_or_group, placeholder: 'Необязательно', combo: 'orGroups' })
-				+ `</div>${hintHTML('У заданий одного шага: одна и та же группа — «и» (нужны все), разные группы или без группы — «или» (любое одно)')}</div>`
 				+ `<div class="field"><p class="field__label">Привязка</p>${togglesHTML({ group: 'anchor', items: ANCHORS, selected: [anchor], single: true })}</div>`
 				+ sub('location', `<input type="text" class="input" name="anchor_location" value="${esc(locName)}" placeholder="Название локации" autocomplete="off" data-combo="locations" aria-label="Локация">`
 					+ hintHTML('Или кликните по метке локации на карте'))
@@ -1712,18 +2154,17 @@ const EDITORS = {
 				if (!created.ok) return `Не удалось создать ветку: ${created.message}`;
 				branches.push(branch = created.row);
 			}
-			const step = parseInt(f.branch_step.value, 10);
+			const rumors = [...editForm.querySelectorAll('[name="rumor_item"]')].map(el => el.value.trim()).filter(Boolean);
 			const res = await saveRow('quests', edit.id, {
 				...place,
 				runame,
 				short_description: f.short_description.value.trim() || null,
 				description: f.description.value.trim() || null,
+				rumors,
 				status: f.status.value,
 				outcome: f.outcome.value.trim() || null,
 				characters: selectedKeys('characters'),
 				branch_id: branch?.id ?? null,
-				branch_step: branch && !Number.isNaN(step) ? step : null,
-				branch_or_group: branch ? f.branch_or_group.value.trim() || null : null,
 				updated_at: now(),
 			});
 			if (!res.ok) return `Не удалось сохранить: ${res.message}`;
@@ -1854,7 +2295,7 @@ editForm.addEventListener('submit', async e => {
 	if (error) showEditError(error);
 });
 
-// ─── Переключатели, ветка, привязка, системные особенности ───
+// ─── Переключатели, ветка, привязка ───
 function toggleEditButton(btn) {
 	const row = btn.closest('[data-group]');
 	if (row.hasAttribute('data-single')) row.querySelectorAll('.btn').forEach(b => b.classList.toggle('selected', b === btn));
@@ -1873,24 +2314,8 @@ function syncAnchor() {
 }
 function syncBranch() {
 	const name = editForm.elements.branch.value.trim();
-	document.getElementById('f-branch-extra').hidden = !name;
 	document.getElementById('f-branch-new').hidden = !name || branches.some(b => sameName(b.runame, name));
 }
-function renderSystemTraits() {
-	document.getElementById('f-chips').innerHTML = edit.systemTraits.map((t, i) =>
-		`<button type="button" class="btn selected" data-action="chip-remove" data-key="${i}" title="Убрать"><span class="btn__label">${esc(t)}</span>${forms.icon('x', 'btn__remove')}</button>`).join('');
-}
-function addSystemTrait() {
-	const input = document.getElementById('f-system-trait');
-	const value = input.value.trim();
-	if (value && !edit.systemTraits.includes(value)) edit.systemTraits.push(value);
-	input.value = '';
-	input.focus();
-	renderSystemTraits();
-}
-editForm.addEventListener('keydown', e => {
-	if (e.key === 'Enter' && e.target.id === 'f-system-trait') { e.preventDefault(); addSystemTrait(); }
-});
 editForm.addEventListener('input', e => {
 	if (!edit) return;
 	const name = e.target.name;
@@ -1908,55 +2333,316 @@ editForm.addEventListener('change', e => {
 	if (e.target.name === 'reputation') editForm.querySelector('.score').dataset.rep = e.target.value;
 });
 
-// ─── Окно ветки: название, описание, названия вариантов ───
-// Ветка — та, что вписана в поле формы задания; такой нет — окно создаёт
-// новую. Как на прежнем сайте, сохраняется сразу, не дожидаясь формы
-// задания (иначе описание ветки терялось бы, если форму закрыть без
-// сохранения). Варианты — «или»-группы: метки у заданий ветки и в этой форме;
-// название варианта — подпись вкладки в журнале.
+// ─── Окно ветки: название, описание, группы заданий и задания без группы ───
+// Группа — сущность quest_groups: имя, «нужны все / хватит одного» и состав.
+// Задание без группы — branch_id есть, group_id пуст. Чип с × убирает задание
+// из ветки целиком; список заданий открывается кликом по полю чипов.
 const dialogError = (d, text) => { d.el.querySelector('[data-error]').textContent = text; };
 function openBranchDialog() {
 	const input = editForm.elements.branch;
 	const name = input.value.trim();
 	const branch = name ? branches.find(b => sameName(b.runame, name)) : null;
 	const members = branch ? quests.filter(q => q.branch_id === branch.id) : [];
-	const keys = sortRu([...members.map(q => q.branch_or_group), editForm.elements.branch_or_group.value.trim()]);
-	const titles = branch?.or_group_titles ?? {};
-	const fallback = key => { const list = members.filter(q => q.branch_or_group === key); return list.length === 1 ? list[0].runame : key; };
+	const draft = {
+		groups: (branch ? (groupsByBranch.get(branch.id) || []) : []).map(g => ({
+			id: g.id, title: g.title, description: g.description || '', require_all: g.require_all,
+			quests: members.filter(q => q.group_id === g.id).map(q => q.id),
+		})),
+		direct: members.filter(q => !q.group_id).map(q => q.id),
+	};
+	const assigned = () => new Set([...draft.direct, ...draft.groups.flatMap(g => g.quests)]);
+	const chipHTML = id => `<span class="branch-chip">${esc(questById.get(id)?.runame ?? '—')}`
+		+ `<button type="button" class="branch-chip__x" data-remove="${id}" title="Убрать из ветки"><img src="images/ui/union.svg" alt=""></button></span>`;
+	const query = {}; // текст поиска по каждому полю чипов
+	const menuHTML = key => {
+		const have = assigned();
+		const filter = (query[key] ?? '').trim();
+		const items = quests.filter(x => !have.has(x.id) && forms.match(x.runame, filter)).sort(byName);
+		return items.length
+			? items.map(x => `<button type="button" class="branch-menu__item" data-pick-quest="${x.id}" data-key="${key}">${esc(x.runame)}</button>`).join('')
+			: `<p class="branch-menu__empty">${filter ? 'Ничего не найдено' : 'Все задания уже добавлены'}</p>`;
+	};
+	const chipFieldHTML = (key, ids) => `<div class="branch-picker">`
+		+ `<div class="branch-chipfield" data-chip-field="${key}">${ids.map(chipHTML).join('')}`
+		+ `<input type="text" class="branch-search" data-search="${key}"${ids.length ? '' : ' placeholder="Начните вводить название задания"'} autocomplete="off" value="${esc(query[key] ?? '')}">`
+		+ `</div>`
+		+ `<div class="branch-menu" data-menu="${key}" hidden>${menuHTML(key)}</div></div>`;
+	const groupHTML = (g, i) => `<div class="branch-group">`
+		+ `<div class="branch-row"><input type="text" class="branch-input" data-title="${i}" value="${esc(g.title)}" placeholder="Название группы" autocomplete="off">`
+		+ `<button type="button" class="branch-icon" data-del-group="${i}" title="Удалить группу"><img src="images/ui/add-button.svg" alt=""></button></div>`
+		+ `<div class="branch-group__body">`
+		+ `<div class="branch-sub"><p class="branch-label">Описание группы</p><textarea class="textarea branch-group__desc" data-group-desc="${i}" rows="2" placeholder="Краткое описание группы (необязательно)">${esc(g.description)}</textarea></div>`
+		+ `<div class="branch-sub"><p class="branch-label">Задания в группе</p>${chipFieldHTML(`group:${i}`, g.quests)}</div>`
+		+ `<div class="branch-sub branch-sub--require"><p class="branch-label">Нужны все задания?</p><div class="branch-toggle">`
+		+ `<button type="button" class="branch-choice${g.require_all ? ' selected' : ''}" data-require="${i}" data-value="1"><strong>Да</strong> <span>[Нужно выполнить все задания]</span></button>`
+		+ `<button type="button" class="branch-choice${g.require_all ? '' : ' selected'}" data-require="${i}" data-value="0"><strong>Нет</strong> <span>[Хватит одного]</span></button>`
+		+ `</div></div></div></div>`;
+	const addGroupHTML = () => `<div class="branch-addrow"><input type="text" class="branch-input" data-new-group placeholder="Название группы" autocomplete="off">`
+		+ `<button type="button" class="branch-icon" data-add-group title="Добавить группу"><img src="images/ui/add-button-plus.svg" alt=""></button></div>`;
 	const d = forms.dialog({
-		title: branch ? 'Ветка заданий' : 'Новая ветка',
+		title: branch ? 'Редактировать ветку заданий' : 'Новая ветка заданий',
 		modal: true,
-		body: `<div class="form">`
-			+ inputField({ name: 'branch_runame', label: 'Название', value: branch?.runame ?? name, required: true })
-			+ editorField({ name: 'branch_description', label: 'Описание', value: branch?.description })
-			+ (keys.length ? `<div class="field"><p class="field__label">Названия вариантов</p>`
-				+ keys.map((k, i) => `<label class="or-title"><span class="or-title__key" title="Метка группы «или» у заданий">${esc(k)}</span>`
-					+ `<input type="text" class="input" name="or_title_${i}" value="${esc(titles[k] ?? '')}" placeholder="${esc(fallback(k))}" autocomplete="off"></label>`).join('')
-				+ hintHTML('Подписи вкладок «или»-групп в журнале; пусто — название задания, если оно в группе одно') + `</div>` : '')
+		className: 'dialog__box--branch',
+		body: `<div class="branch-form">`
+			+ `<div class="branch-sec branch-sec--name">${fieldLabel('Название', 'f-branch_runame', true)}`
+			+ `<input type="text" class="branch-input" id="f-branch_runame" name="branch_runame" value="${esc(branch?.runame ?? name)}" autocomplete="off"></div>`
+			+ `<div class="branch-sec branch-sec--desc">${fieldLabel('Описание', 'f-branch_description')}`
+			+ forms.editorHTML({ id: 'f-branch_description', name: 'branch_description', value: branch?.description ?? '', compact: true })
+			+ `<p class="branch-desc-limit" data-desc-limit>Максимум 5 строк в карточке ветки</p></div>`
+			+ `<div class="branch-section"><div class="branch-heading">Задания <span>[Без группы]</span></div><div data-direct></div></div>`
+			+ `<div class="branch-section"><div class="branch-heading">Группы заданий</div><div data-groups></div></div>`
 			+ `<p class="form__error" data-error></p></div>`,
 		foot: `<button type="button" class="btn btn--action" data-dialog-close><span class="btn__label">Отмена</span></button>`
 			+ `<span class="dialog__spacer"></span>`
+			+ `<button type="button" class="btn btn--icon btn--action btn--danger" data-branch-delete data-confirm="Точно удалить?"><span class="btn__icon">${forms.icon('trash', 'btn__svg')}</span><span class="btn__label">Удалить</span></button>`
 			+ `<button type="button" class="btn btn--primary" data-save><span class="btn__label">Сохранить</span></button>`,
 	});
 	const field = n => d.el.querySelector(`[name="${n}"]`);
 	const saveBtn = d.el.querySelector('[data-save]');
+	const deleteBtn = d.el.querySelector('[data-branch-delete]');
+	deleteBtn.hidden = !branch; // удалять можно только существующую ветку
+	const groupsBox = d.el.querySelector('[data-groups]');
+	const directBox = d.el.querySelector('[data-direct]');
+	const renderGroups = () => { groupsBox.innerHTML = draft.groups.map(groupHTML).join('') + addGroupHTML(); };
+	const renderDirect = () => { directBox.innerHTML = `<div class="branch-group">${chipFieldHTML('direct', draft.direct)}</div>`; };
+	const closeMenus = () => d.el.querySelectorAll('.branch-menu').forEach(m => { m.hidden = true; });
+	const addQuest = (key, id) => {
+		if (key === 'direct') draft.direct.push(id);
+		else draft.groups[+key.split(':')[1]]?.quests.push(id);
+	};
+	const removeQuest = id => {
+		draft.direct = draft.direct.filter(x => x !== id);
+		draft.groups.forEach(g => { g.quests = g.quests.filter(x => x !== id); });
+	};
+	// Новая группа — из строки «Название группы» (Enter или кнопка «+»).
+	const addGroup = () => {
+		const inp = d.el.querySelector('[data-new-group]');
+		const v = inp?.value.trim() ?? '';
+		if (!v) { inp?.focus(); return; }
+		draft.groups.push({ id: null, title: v, description: '', require_all: true, quests: [] });
+		renderGroups();
+		d.el.querySelector('[data-new-group]')?.focus();
+	};
+	const deleteBranch = async () => {
+		if (!branch) return;
+		deleteBtn.disabled = true;
+		deleteBtn.querySelector('.btn__label').textContent = 'Удаляю…';
+		const fail = msg => {
+			deleteBtn.disabled = false;
+			deleteBtn.querySelector('.btn__label').textContent = 'Удалить';
+			dialogError(d, msg);
+		};
+		try {
+			// Сначала отвязываем задания, потом удаляем ветку (группы уйдут каскадом).
+			if (members.length) {
+				const r = await runWrite(db('quests').update({ branch_id: null, group_id: null }).in('id', members.map(q => q.id)));
+				if (!r.ok) return fail(`Не удалось отвязать задания: ${r.message}`);
+			}
+			const res = await runWrite(db('quest_branches').delete().eq('id', branch.id));
+			if (!res.ok) return fail(`Не удалось удалить ветку: ${res.message}`);
+			branches = branches.filter(b => b.id !== branch.id);
+			groups = groups.filter(g => g.branch_id !== branch.id);
+			quests = quests.map(q => q.branch_id === branch.id ? { ...q, branch_id: null, group_id: null } : q);
+			if (edit?.kind === 'quest') { input.value = ''; syncBranch(); }
+			cacheSave();
+			d.close();
+			refreshAll();
+		} catch (e) {
+			fail(`Ошибка удаления: ${e.message || e}`);
+		}
+	};
+	d.el.addEventListener('click', e => {
+		const delBranch = e.target.closest('[data-branch-delete]');
+		if (delBranch) { deleteBranch(); return; }
+		const remove = e.target.closest('[data-remove]');
+		if (remove) { e.stopPropagation(); removeQuest(remove.dataset.remove); renderGroups(); renderDirect(); return; }
+		const pick = e.target.closest('[data-pick-quest]');
+		if (pick) {
+			const key = pick.dataset.key;
+			addQuest(key, pick.dataset.pickQuest);
+			query[key] = ''; // после выбора поле ввода очищается
+			renderGroups();
+			renderDirect();
+			const input = d.el.querySelector(`[data-search="${key}"]`);
+			if (input) {
+				input.value = '';
+				input.focus();
+			}
+			const menu = d.el.querySelector(`.branch-menu[data-menu="${key}"]`);
+			if (menu) { menu.innerHTML = menuHTML(key); menu.hidden = false; }
+			return;
+		}
+		const chipField = e.target.closest('[data-chip-field]');
+		if (chipField) {
+			const key = chipField.dataset.chipField;
+			const menu = d.el.querySelector(`.branch-menu[data-menu="${key}"]`);
+			if (!menu) return;
+			closeMenus();
+			menu.innerHTML = menuHTML(key);
+			menu.hidden = false;
+			const input = chipField.querySelector('[data-search]');
+			if (input && e.target !== input) input.focus();
+			return;
+		}
+		const del = e.target.closest('[data-del-group]');
+		if (del) { draft.groups.splice(+del.dataset.delGroup, 1); renderGroups(); return; }
+		const add = e.target.closest('[data-add-group]');
+		if (add) { addGroup(); return; }
+		const req = e.target.closest('[data-require]');
+		if (req) {
+			const g = draft.groups[+req.dataset.require];
+			if (!g) return;
+			g.require_all = req.dataset.value === '1';
+			req.closest('.branch-toggle').querySelectorAll('[data-require]').forEach(b => b.classList.toggle('selected', b === req));
+			return;
+		}
+		closeMenus();
+	});
+	d.el.addEventListener('input', e => {
+		const search = e.target.closest('[data-search]');
+		if (search) {
+			const key = search.dataset.search;
+			query[key] = search.value;
+			const menu = d.el.querySelector(`.branch-menu[data-menu="${key}"]`);
+			if (menu) { menu.innerHTML = menuHTML(key); menu.hidden = false; }
+			return;
+		}
+		if (e.target.matches('[data-title]')) draft.groups[+e.target.dataset.title].title = e.target.value;
+		if (e.target.matches('[data-group-desc]')) draft.groups[+e.target.dataset.groupDesc].description = e.target.value;
+	});
+	// Фокус на поле поиска (клик или Tab) — сразу открывает список.
+	d.el.addEventListener('focusin', e => {
+		const search = e.target.closest('[data-search]');
+		if (!search) return;
+		const key = search.dataset.search;
+		const menu = d.el.querySelector(`.branch-menu[data-menu="${key}"]`);
+		if (menu) { closeMenus(); menu.innerHTML = menuHTML(key); menu.hidden = false; }
+	});
+	// Клавиатура: ↓/↑ с ввода — в список (и обратно), Enter — выбрать, Esc — закрыть.
+	d.el.addEventListener('keydown', e => {
+		if (e.key === 'Enter' && e.target.closest('[data-new-group]')) {
+			e.preventDefault();
+			addGroup();
+			return;
+		}
+		const search = e.target.closest('[data-search]');
+		const item = e.target.closest('[data-pick-quest]');
+		if (!search && !item) return;
+		const picker = (search ?? item).closest('.branch-picker');
+		const menu = picker?.querySelector('.branch-menu');
+		const items = menu ? [...menu.querySelectorAll('[data-pick-quest]')] : [];
+		if (!menu || menu.hidden) return;
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			menu.hidden = true;
+			(search ?? picker.querySelector('[data-search]'))?.focus();
+			return;
+		}
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+			if (!items.length) return;
+			e.preventDefault();
+			const dir = e.key === 'ArrowDown' ? 1 : -1;
+			if (search) {
+				items[dir > 0 ? 0 : items.length - 1].focus();
+				return;
+			}
+			const next = items.indexOf(item) + dir;
+			if (next < 0 || next >= items.length) picker.querySelector('[data-search]')?.focus();
+			else items[next].focus();
+			return;
+		}
+		if (e.key === 'Enter' && search) {
+			// Enter в поле ввода — первое найденное задание.
+			e.preventDefault();
+			items[0]?.click();
+		}
+	});
+	renderGroups();
+	renderDirect();
+	// Проверка лимита 5 строк для описания ветки в .qc__top (303px, 14px/16px Beaufort for Haven)
+	const descLimitEl = d.el.querySelector('[data-desc-limit]');
+	const countBranchDescLines = text => {
+		const plain = firstParagraph(text);
+		if (!plain) return 0;
+		const p = document.createElement('p');
+		p.style.cssText = 'position:fixed;left:-9999px;top:0;width:303px;margin:0;padding:0;font:400 14px/16px "Beaufort for Haven",sans-serif;visibility:hidden;';
+		p.textContent = plain;
+		document.body.appendChild(p);
+		const lines = Math.round(p.getBoundingClientRect().height / 16);
+		p.remove();
+		return lines;
+	};
+	const syncBranchDescLimit = () => {
+		const n = countBranchDescLines(field('branch_description').value);
+		const over = n > 5;
+		descLimitEl.textContent = over ? `Слишком длинное описание: ${n} из 5 строк в карточке` : `Строк в карточке ветки: ${n} / 5`;
+		descLimitEl.classList.toggle('is-over', over);
+		return n;
+	};
+	field('branch_description').addEventListener('input', syncBranchDescLimit);
+	syncBranchDescLimit();
 	field('branch_runame').focus();
 	saveBtn.addEventListener('click', async () => {
 		const runame = field('branch_runame').value.trim();
 		if (!runame) return dialogError(d, 'Укажите название ветки');
+		if (syncBranchDescLimit() > 5) return dialogError(d, 'Описание ветки не должно превышать 5 строк в карточке');
 		if (branches.some(b => b !== branch && sameName(b.runame, runame))) return dialogError(d, 'Ветка с таким названием уже есть');
-		const or_group_titles = { ...titles };
-		keys.forEach((k, i) => { const v = field(`or_title_${i}`).value.trim(); if (v) or_group_titles[k] = v; else delete or_group_titles[k]; });
+		if (draft.groups.some(g => !g.title.trim())) return dialogError(d, 'Укажите название каждой группы или удалите пустую');
 		saveBtn.disabled = true;
 		saveBtn.querySelector('.btn__label').textContent = 'Сохраняю…';
-		const res = await saveRow('quest_branches', branch?.id, { runame, description: field('branch_description').value.trim() || null, or_group_titles });
-		saveBtn.disabled = false;
-		saveBtn.querySelector('.btn__label').textContent = 'Сохранить';
-		if (!res.ok) return dialogError(d, `Не удалось сохранить: ${res.message}`);
-		branches = branches.filter(b => b.id !== res.row.id).concat(res.row);
-		if (edit?.kind === 'quest') { input.value = res.row.runame; syncBranch(); }
-		d.close();
-		refreshAll();
+		const fail = msg => {
+			saveBtn.disabled = false;
+			saveBtn.querySelector('.btn__label').textContent = 'Сохранить';
+			dialogError(d, msg);
+		};
+		try {
+			const res = await saveRow('quest_branches', branch?.id, { runame, description: field('branch_description').value.trim() || null });
+			if (!res.ok) return fail(`Не удалось сохранить ветку: ${res.message}`);
+			const branchRow = res.row;
+			// Группы: существующие обновляем, новые вставляем (порядок = sort).
+			const savedGroups = [];
+			for (const [i, g] of draft.groups.entries()) {
+				const payload = { branch_id: branchRow.id, title: g.title.trim(), description: g.description.trim() || null, require_all: !!g.require_all, sort: i };
+				const r = await saveRow('quest_groups', g.id ?? null, payload);
+				if (!r.ok) return fail(`Не удалось сохранить группу «${g.title}»: ${r.message}`);
+				savedGroups.push(r.row);
+				g.id = r.row.id;
+			}
+			// Удалённые группы.
+			const keep = new Set(savedGroups.map(r => r.id));
+			const gone = (groupsByBranch.get(branchRow.id) || []).filter(g => !keep.has(g.id)).map(g => g.id);
+			if (gone.length) {
+				const r = await runWrite(db('quest_groups').delete().in('id', gone));
+				if (!r.ok) return fail(`Не удалось удалить группу: ${r.message}`);
+			}
+			// Задания: назначить ветку и группу (null — без группы).
+			const target = new Map();
+			draft.direct.forEach(id => target.set(id, null));
+			savedGroups.forEach((r, i) => draft.groups[i].quests.forEach(id => target.set(id, r.id)));
+			const before = new Set(members.map(q => q.id));
+			for (const [id, gid] of target) {
+				const r = await runWrite(db('quests').update({ branch_id: branchRow.id, group_id: gid }).eq('id', id));
+				if (!r.ok) return fail(`Не удалось обновить задание: ${r.message}`);
+			}
+			const removeIds = [...before].filter(id => !target.has(id));
+			if (removeIds.length) {
+				const r = await runWrite(db('quests').update({ branch_id: null, group_id: null }).in('id', removeIds));
+				if (!r.ok) return fail(`Не удалось убрать задания из ветки: ${r.message}`);
+			}
+			// Локальные данные — без повторной загрузки.
+			branches = branches.filter(b => b.id !== branchRow.id).concat(branchRow);
+			groups = groups.filter(g => g.branch_id !== branchRow.id).concat(savedGroups);
+			quests = quests.map(q => target.has(q.id)
+				? { ...q, branch_id: branchRow.id, group_id: target.get(q.id) }
+				: (removeIds.includes(q.id) ? { ...q, branch_id: null, group_id: null } : q));
+			if (edit?.kind === 'quest') { input.value = branchRow.runame; syncBranch(); }
+			cacheSave();
+			d.close();
+			refreshAll();
+		} catch (e) {
+			fail(`Ошибка сохранения: ${e.message || e}`);
+		}
 	});
 }
 
@@ -2070,7 +2756,7 @@ function clearDraft() {
 // тянется мышью (клик мимо рамки — перенести её туда), колесо и ползунок —
 // масштаб. Хранится как { x, y, zoom } (см. popBgHTML) — кадр не искажается
 // при любом размере картинки. У фракции — просто герб, как в «Славе».
-const BG_W = 340, BG_H = 365;
+const BG_W = 340, BG_H = 104;
 const CROP_MAX = { w: 324, h: 200 };   // обзор — по ширине поля, не выше 200px
 // Что принимает хранилище (supabase/2026-10-new-design.sql, бакет images).
 const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif' };
@@ -2430,7 +3116,7 @@ async function cycleVisitState(id) {
 	const btn = document.querySelector('[data-action="cycle-visit"]');
 	if (btn) {
 		const lv = row.visit_state;
-		btn.className = `visit-toggle visit-toggle--${lv}`;
+		btn.className = `pop-btn visit-toggle visit-toggle--${lv}`;
 		btn.title = VISIT_TIP[lv];
 		btn.setAttribute('aria-label', VISIT_TIP[lv]);
 		const img = btn.querySelector('img');
@@ -2459,16 +3145,89 @@ function toggleInSet(set, key) { set.has(key) ? set.delete(key) : set.add(key); 
 
 document.addEventListener('click', e => {
 	const el = e.target.closest('[data-action]');
-	if (!el) return;
+	if (!el) { closeAllLocDropdowns(); return; }
 	const { action, key, id } = el.dataset;
+	if (action !== 'qc-loc-toggle' && action !== 'qc-loc-pick') closeAllLocDropdowns();
 	switch (action) {
 		case 'section': openSection(el.closest('.sb-section').dataset.section); break;
 		case 'type': toggleInSet(state.typesOn, key); syncLocations(); updateMarkers(); break;
 		case 'layer': state.layers[key] = !state.layers[key]; syncLayers(); updateLayers(); break;
-		case 'status': state.status[key] = !state.status[key]; renderJournal(); updateMarkers(); syncQuestCount(); break;
 		case 'chain': switchChain(state.openChainId === id ? null : id); break;
-		case 'chain-tab': state.chainTab[id] = key; delete state.chainQuest[id]; refreshChainBody(id); break;
-		case 'chain-quest': state.chainQuest[id] = key; refreshChainBody(id); break;
+		case 'qc-group': {
+			const grp = el.closest('[data-group]');
+			const tabs = el.closest('[data-tabs]');
+			if (!grp) break;
+			const isOpen = grp.classList.contains('is-open');
+			if (isOpen) {
+				closeGroupEl(grp);
+				delete state.chainTab[id];
+				delete state.chainQuest[id];
+			} else {
+				tabs?.querySelectorAll(':scope > [data-group].is-open').forEach(other => {
+					if (other !== grp) closeGroupEl(other);
+				});
+				collapseQuestsIn(grp);
+				grp.classList.add('is-open');
+				grp.querySelector('.qc-group__hdr')?.setAttribute('aria-expanded', 'true');
+				syncOverflow(grp.querySelector('.qc-group__body-in'), true);
+				grp.closest('.qc__body-in')?.classList.add('is-visible');
+				state.chainTab[id] = key;
+				delete state.chainQuest[id];
+			}
+		} break;
+		case 'qc-quest': {
+			const quest = el.closest('[data-quest]');
+			if (!quest) break;
+			const scope = quest.closest('[data-group]') || quest.closest('[data-tabs]') || quest.closest('.journal__list');
+			const willOpen = !quest.classList.contains('is-open');
+			if (willOpen && scope) {
+				scope.querySelectorAll('[data-quest].is-open').forEach(other => {
+					if (other !== quest) {
+						other.classList.remove('is-open');
+						other.querySelector('.quest__head-row')?.setAttribute('aria-expanded', 'false');
+						syncOverflow(other.querySelector('.quest__body-in'), false);
+					}
+				});
+			}
+			quest.classList.toggle('is-open', willOpen);
+			quest.querySelector('.quest__head-row')?.setAttribute('aria-expanded', String(willOpen));
+			syncOverflow(quest.querySelector('.quest__body-in'), willOpen);
+			const branchId = quest.closest('[data-chain]')?.dataset.chain;
+			if (branchId) {
+				if (willOpen) state.chainQuest[branchId] = id;
+				else delete state.chainQuest[branchId];
+			}
+		} break;
+		case 'qc-loc-toggle': {
+			e.stopPropagation();
+			const dd = el.closest('[data-dd]');
+			if (!dd) break;
+			const willOpen = !dd.classList.contains('is-open');
+			closeAllLocDropdowns(dd);
+			dd.classList.toggle('is-open', willOpen);
+			if (willOpen) {
+				dd.closest('.quest__body-in')?.classList.add('is-visible');
+				dd.closest('.qc-group__body-in')?.classList.add('is-visible');
+				dd.closest('.qc__body-in')?.classList.add('is-visible');
+			}
+		} break;
+		case 'qc-loc-pick': {
+			e.stopPropagation();
+			state.locPick[key] = id;
+			const chainEl = el.closest('[data-chain]');
+			if (chainEl) refreshChainBody(chainEl.dataset.chain);
+			closeAllLocDropdowns();
+		} break;
+		case 'focus-quest': {
+			const q = quests.find(x => x.id === id);
+			if (!q) break;
+			if (q.anchor_kind === 'location') {
+				const row = markerById.get(q.anchor_location_id);
+				if (row) { openLocationPopup(row); break; }
+			}
+			const ll = questLatLng(q);
+			if (ll) flyTo(ll);
+		} break;
 		case 'faction':
 			state.openFactionId = state.openFactionId === id ? null : id;
 			document.querySelectorAll('.faction').forEach(f => f.classList.toggle('is-open', f.dataset.faction === state.openFactionId));
@@ -2479,6 +3238,19 @@ document.addEventListener('click', e => {
 		} break;
 		case 'open-location': { const row = markerById.get(id); if (row) openLocationPopup(row); } break;
 		case 'open-quest': { const q = quests.find(x => x.id === id); if (q) openQuestPopup(q); } break;
+		case 'open-image': {
+			const src = el.dataset.src;
+			if (src) openImageLightbox(src, el.dataset.title || '', el.dataset.credit || '');
+		} break;
+		case 'add-rumor': {
+			const list = editForm.querySelector('[data-rumor-list]');
+			if (!list) break;
+			list.insertAdjacentHTML('beforeend', rumorRowHTML(''));
+			list.lastElementChild?.querySelector('textarea')?.focus();
+		} break;
+		case 'remove-rumor': {
+			el.closest('.rumor-item')?.remove();
+		} break;
 		case 'open-province':
 			state.openProvinces.add(key ?? id); revealSection('provinces'); renderProvinces();
 			sectionEls.provinces.querySelector(`[data-province="${CSS.escape(key ?? id)}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
@@ -2486,14 +3258,12 @@ document.addEventListener('click', e => {
 		case 'open-chain': {
 			const q = quests.find(x => x.id === id);
 			if (!q?.branch_id) break;
-			if (chainGroups(chainMembers(q.branch_id)).size >= 2) state.chainTab[q.branch_id] = branchGroupKey(q);
+			state.chainTab[q.branch_id] = q.group_id ? `g:${q.group_id}` : `q:${q.id}`;
 			state.chainQuest[q.branch_id] = q.id;
 			refreshChainBody(q.branch_id);
-			// Если журнал был свёрнут — ветка раскрывается, когда он раскрылся:
-			// прокрутка считается по его итоговой высоте.
 			const journalWasOpen = state.openSection === 'journal';
 			revealSection('journal');
-			setTimeout(() => switchChain(q.branch_id), journalWasOpen ? 0 : animDuration() * 1000 + 30);
+			setTimeout(() => switchChain(q.branch_id, { preserveGroup: true }), journalWasOpen ? 0 : animDuration() * 1000 + 30);
 		} break;
 		case 'f-type': toggleInSet(state.search.types, key); syncSearchFilters(); renderFiltered(); break;
 		case 'f-trait': toggleInSet(state.search.traits, key); syncSearchFilters(); renderFiltered(); break;
@@ -2525,9 +3295,7 @@ document.addEventListener('click', e => {
 		case 'branch-dialog': openBranchDialog(); break;
 		case 'edit-delete': removeEdited(); break;
 		case 'edit-toggle': toggleEditButton(el); break;
-		case 'chip-add': addSystemTrait(); break;
 		case 'image-file': document.getElementById('f-image-file').click(); break;
-		case 'chip-remove': edit.systemTraits.splice(+key, 1); renderSystemTraits(); break;
 	}
 });
 
@@ -2639,6 +3407,42 @@ function onMeasureMove(e) {
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && state.measuring) setMeasuring(false); });
 
+// ─── Полноэкранный просмотр картинки локации ──────────────────────────────
+let imgLightbox = null;
+function closeImageLightbox() {
+	if (!imgLightbox) return;
+	const el = imgLightbox;
+	imgLightbox = null;
+	el.classList.remove('is-open');
+	setTimeout(() => el.remove(), 220);
+}
+function openImageLightbox(src, title = '', credit = '') {
+	closeImageLightbox();
+	const el = document.createElement('div');
+	el.className = 'img-lightbox';
+	el.setAttribute('role', 'dialog');
+	el.setAttribute('aria-modal', 'true');
+	if (title) el.setAttribute('aria-label', title);
+	el.innerHTML = `<figure class="img-lightbox__frame">`
+		+ `<img class="img-lightbox__img" src="${esc(src)}" alt="${esc(title)}">`
+		+ (credit ? `<figcaption class="img-lightbox__credit">${esc(credit)}</figcaption>` : '')
+		+ `</figure>`;
+	el.addEventListener('click', e => {
+		if (e.target.closest('.img-lightbox__credit')) return;
+		if (window.getSelection()?.toString()) return;
+		closeImageLightbox();
+	});
+	document.body.appendChild(el);
+	imgLightbox = el;
+	requestAnimationFrame(() => el.classList.add('is-open'));
+}
+document.addEventListener('keydown', e => {
+	if (e.key === 'Escape' && imgLightbox) {
+		e.preventDefault();
+		closeImageLightbox();
+	}
+});
+
 // ─── Вход (админ) ─────────────────────────────────────────────────────────
 // Админ — любой вошедший (так же устроены правила доступа в базе). Слухи база
 // отдаёт только вошедшему, поэтому при входе и выходе данные перечитываются.
@@ -2696,7 +3500,7 @@ if (supabaseClient) supabaseClient.auth.onAuthStateChange((_event, session) => {
 const loadState = { status: 'loading', error: '' };
 let dataLoaded = false;    // была ли хоть одна успешная загрузка (или кэш)
 const LOAD_TIMEOUT_MS = 40000; // дольше — считаем сеть/базу зависшими; запас под медленный канал
-const CACHE_KEY = 'haven-map:data:v3'; // v3 — сброс устаревшего кэша (битые ссылки на гербы, старые отметки)
+const CACHE_KEY = 'haven-map:data:v4'; // v4 — добавлены группы веток (quest_groups)
 
 // Пустое состояние раздела: пока данных нет — «Загрузка…», при сбое — сообщение
 // с кнопкой «Повторить», иначе обычное «Ничего не найдено».
@@ -2713,7 +3517,7 @@ function emptyHTML() {
 // Кэш в localStorage: повторный визит рисуется мгновенно, свежие данные
 // подтягиваются в фоне (stale-while-revalidate) — маскирует медленный Supabase.
 function cacheSave() {
-	try { localStorage.setItem(CACHE_KEY, JSON.stringify({ markers, quests, branches, factions, at: Date.now() })); }
+	try { localStorage.setItem(CACHE_KEY, JSON.stringify({ markers, quests, branches, groups, factions, at: Date.now() })); }
 	catch (e) { /* приватный режим / переполнен localStorage — не критично */ }
 }
 function cacheLoad() {
@@ -2725,6 +3529,7 @@ function cacheLoad() {
 		markers = d.markers;
 		quests = d.quests;
 		branches = Array.isArray(d.branches) ? d.branches : [];
+		groups = Array.isArray(d.groups) ? d.groups : [];
 		factions = Array.isArray(d.factions) ? d.factions : [];
 		quests.forEach(x => { if (x.status === 'active') x.status = 'known'; });
 		return true;
@@ -2732,10 +3537,13 @@ function cacheLoad() {
 }
 
 function indexData() {
-	[markerById, branchById, questsByBranch, questsByLocation, questsByProvince].forEach(m => m.clear());
+	[markerById, branchById, groupById, questById, questsByBranch, questsByLocation, questsByProvince].forEach(m => m.clear());
+	groupsByBranch.clear();
 	markers.forEach(r => markerById.set(r.id, r));
 	branches.forEach(r => branchById.set(r.id, r));
+	groups.forEach(r => { groupById.set(r.id, r); pushTo(groupsByBranch, r.branch_id, r); });
 	quests.forEach(r => {
+		questById.set(r.id, r);
 		if (r.branch_id) pushTo(questsByBranch, r.branch_id, r);
 		if (r.anchor_kind === 'location' && r.anchor_location_id) pushTo(questsByLocation, r.anchor_location_id, r);
 		if (r.anchor_kind === 'province' && r.anchor_province_id) pushTo(questsByProvince, r.anchor_province_id, r);
@@ -2797,9 +3605,10 @@ async function load() {
 	// default_data (дублирует описание) в общий список не берём — он нужен только
 	// в окне «Восстановить по умолчанию», там и запрашиваем по требованию.
 	const runQueries = () => restGet([
-		'markers?select=id,runame,engname,description,faction,province,location_type,traits,image,image_view,lat,lng,visit_state,is_default&order=runame',
+		'markers?select=id,runame,engname,description,faction,province,location_type,traits,image,image_view,image_credit,lat,lng,visit_state,is_default&order=runame',
 		'quests?select=*&order=runame',
 		'quest_branches?select=*&order=runame',
+		'quest_groups?select=*&order=sort,title',
 		'factions?select=*',
 	], LOAD_TIMEOUT_MS);
 	try {
@@ -2815,11 +3624,12 @@ async function load() {
 			}
 		}
 		if (seq !== loadSeq) return;
-		const [m, q, b, f] = res;
+		const [m, q, b, g, f] = res;
 		markers = m || [];
 		quests = q || [];
 		quests.forEach(x => { if (x.status === 'active') x.status = 'known'; }); // «Активно» упразднён
 		branches = b || [];
+		groups = g || [];
 		factions = f || [];
 		dataLoaded = true;
 		loadState.status = 'ready';
