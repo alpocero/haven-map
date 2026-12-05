@@ -175,23 +175,13 @@ button, input, select, textarea, optgroup, option {
 .leaflet-tooltip.location-name-label::before {
 	display: none;
 }
-/* Только iOS/iPadOS (WebKit): убираем «шипастый» text-stroke, заменяя на сплошную
-   8-направленную 1.5px обводку (та же внешняя толщина, что у 3px stroke fill) + 2 мягкие тени;
-   на Windows/Android/macOS Chrome правило не срабатывает. */
+/* Только iOS/iPadOS (WebKit): уменьшаем толщину text-stroke вдвое (3px → 1.5px)
+   и оставляем одну аккуратную тень вместо тройного жирного блюра; Windows не затрагивается. */
 @supports (-webkit-touch-callout: none) {
 	.leaflet-tooltip.location-name-label {
-		-webkit-text-stroke: 0;
-		text-shadow:
-			-1.5px 0 0 #2d140c,
-			1.5px 0 0 #2d140c,
-			0 -1.5px 0 #2d140c,
-			0 1.5px 0 #2d140c,
-			-1px -1px 0 #2d140c,
-			1px -1px 0 #2d140c,
-			-1px 1px 0 #2d140c,
-			1px 1px 0 #2d140c,
-			0 0 3px #2d140c,
-			0 0 5px #190b07;
+		-webkit-text-stroke: 1.5px #2d140c;
+		paint-order: stroke fill;
+		text-shadow: 0 0 2px #190b07;
 	}
 }
 #map.show-location-names .leaflet-tooltip.location-name-label {
